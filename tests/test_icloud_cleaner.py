@@ -351,6 +351,45 @@ class FolderGroupTests(TreeCase):
         self.assertFalse(outcomes[0].ok)
         self.assertTrue(os.path.isdir(folder))
 
+    def test_local_only_content_blocks_whole_folder(self):
+        # .nosync 는 사용자가 일부러 이 Mac 에만 둔 것이다. 폴더를 통째로 지우면 함께 사라지므로
+        # 그런 폴더는 통째 후보로 내지 않는다.
+        folder = self.build()
+        make(self.root, "보관/2019 자료/영상/raw.nosync/원본.mov", 50 * MB, 1500)
+        age_tree(folder, 1500)
+        _, _, cands = self.scan()
+        rels = [c.rel for c in cands]
+        self.assertNotIn("보관/2019 자료", rels)
+        self.assertNotIn("보관/2019 자료/영상", rels)
+        self.assertIn("보관/2019 자료/영상/발표.mov", rels)  # 파일 단위로는 여전히 후보
+
+    def test_local_only_content_blocks_project_and_bundle(self):
+        r = self.root
+        make(r, "proj/package.json", 100, 900)
+        make(r, "proj/src/big.js", 3 * MB, 900)
+        make(r, "proj/data.nosync/model.bin", 9 * MB, 900)
+        make(r, "Lib.photoslibrary/a.jpg", 3 * MB, 900)
+        make(r, "Lib.photoslibrary/cache.nosync/b.jpg", 3 * MB, 900)
+        make(r, "Other.photoslibrary/a.jpg", 3 * MB, 900)
+        make(r, "최근.txt", 10, 1)
+        for name in ("proj", "Lib.photoslibrary", "Other.photoslibrary"):
+            age_tree(os.path.join(r, name), 900)
+        _, _, cands = self.scan()
+        self.assertEqual([c.rel for c in cands], ["Other.photoslibrary"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root 는 권한 제한을 받지 않음")
+    def test_unreadable_subfolder_blocks_whole_folder(self):
+        folder = self.build()
+        locked = os.path.join(folder, "잠긴 폴더")
+        make(self.root, "보관/2019 자료/잠긴 폴더/최근 파일.txt", 10, 1)
+        age(locked, 1500)
+        age(folder, 1500)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        _, result, cands = self.scan()
+        self.assertTrue(result.errors)
+        self.assertNotIn("보관/2019 자료", [c.rel for c in cands])
+
     def test_expand(self):
         self.build()
         opts, result, cands = self.scan()
@@ -545,6 +584,35 @@ class ExecuteTests(TreeCase):
         self.assertTrue(os.path.exists(outside))
         self.assertTrue(os.path.isdir(os.path.join(self.root, ".Trash")))
         self.assertTrue(os.path.exists(self.keep))
+
+    def test_tricky_path_spellings_are_refused(self):
+        # plan 파일을 손으로 고치다 생길 수 있는 경로들. 어느 것도 상위 폴더를 지워서는 안 된다.
+        base, roots = ic.discover_roots(self.root)
+        docs = os.path.join(self.root, "docs")
+        victims = [
+            self.root + os.sep,                      # 루트 + 슬래시
+            os.path.join(docs, ".."),                # 루트를 가리킴
+            os.path.join(docs, "."),
+            os.path.join(docs, "..", ".Trash"),
+            os.path.join(self.root, ".Trash") + os.sep,
+            self.root + "2",                         # 이름이 루트로 시작하는 옆 폴더
+        ]
+        os.makedirs(self.root + "2")
+        entries = [ic.Item(path=p, container="", rel="x", size=-1, mtime=-1, last_used=0) for p in victims]
+        outcomes = ic.execute(entries, "delete", base, roots, ic.Options(root=self.root))
+        self.assertEqual([o.ok for o in outcomes], [False] * len(victims), [o.message for o in outcomes])
+        self.assertTrue(os.path.exists(self.keep))
+        self.assertTrue(os.path.isdir(os.path.join(self.root, ".Trash")))
+        self.assertTrue(os.path.isdir(self.root + "2"))
+
+    def test_trailing_slash_on_a_real_item_still_works(self):
+        base, roots = ic.discover_roots(self.root)
+        folder = os.path.join(self.root, "임시폴더")
+        make(self.root, "임시폴더/a.bin", 10, 1)
+        entry = ic.Item(path=folder + os.sep, container="", rel="x", size=-1, mtime=-1, last_used=0)
+        outcomes = ic.execute([entry], "delete", base, roots, ic.Options(root=self.root))
+        self.assertTrue(outcomes[0].ok, outcomes[0].message)
+        self.assertFalse(os.path.exists(folder))
 
     def test_standard_folders_are_protected(self):
         base = os.path.join(self.tmp, "Mobile Documents")

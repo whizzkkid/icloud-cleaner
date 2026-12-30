@@ -306,6 +306,7 @@ function run(argv) {
   var checked = 0, errors = 0, found = [];
   for (var r = 1; r < argv.length; r++) {
     var root = $.NSURL.fileURLWithPath(argv[r]);
+    var prefix = js(root.path) + "/";
     var all = fm.enumeratorAtURLIncludingPropertiesForKeysOptionsErrorHandler(root, keys, 2, null).allObjects;
     var n = all.count;
     for (var i = 0; i < n; i++) {
@@ -313,8 +314,9 @@ function run(argv) {
       checked++;
       try {
         var d = ObjC.deepUnwrap(u.resourceValuesForKeysError(keys, null));
-        if (!(dirName in d)) { errors++; }
-        else if (d[keyName]) { found.push(js(u.path)); }
+        var p = js(u.path);
+        if (!(dirName in d) || p.indexOf(prefix) !== 0) { errors++; }
+        else if (d[keyName]) { found.push((r - 1) + "\\t" + p.substring(prefix.length)); }
       } catch (e) { errors++; }
     }
   }
@@ -345,7 +347,13 @@ def find_flagged_paths(root_paths: Sequence[str], key: str = "NSURLUbiquitousIte
     # 하나도 살펴보지 못했다면(권한 문제 등) '없음'이 아니라 '모름'이다.
     if proc.returncode != 0 or not head or int(head.group(1)) == 0 or int(head.group(2)) > 0:
         return None
-    return {nfc(x) for x in lines[1:] if x.strip()}
+    found: Set[str] = set()
+    for line in lines[1:]:
+        # "폴더 번호<TAB>그 폴더 안에서의 경로" — 우리가 넘긴 폴더 경로에 그대로 이어 붙인다.
+        index, tab, rel = line.partition("\t")
+        if tab and index.isdigit() and int(index) < len(root_paths) and rel:
+            found.add(nfc(os.path.join(root_paths[int(index)], rel)))
+    return found
 
 
 _AS_TRASH = """
@@ -533,6 +541,11 @@ def is_unsynced_name(name: str) -> bool:
     return low == ".ds_store" or low == "tmp" or low.endswith(".tmp") or ".nosync" in low
 
 
+def is_local_only_name(name: str) -> bool:
+    """사용자가 일부러 iCloud 에 올리지 않고 이 Mac 에만 둔 것. 지우면 어디에도 남지 않는다."""
+    return ".nosync" in name.lower()
+
+
 def is_junk_file(low_name: str) -> bool:
     return (
         low_name in JUNK_NAMES
@@ -622,6 +635,7 @@ class Item:
     origin: str = "drive"  # drive / app / trash
     legacy_stub: bool = False
     excluded: bool = False
+    blocked: bool = False  # 안을 다 확인하지 못했거나 .nosync 내용이 들어 있어 통째로 지우면 안 됨
     owner_rel: str = ""  # 프로젝트에서 따로 떼어 낸 캐시 폴더라면 그 프로젝트의 rel / path
     owner_path: str = ""
     # 분류 결과
@@ -657,6 +671,7 @@ class Agg:
     mtime: float = 0.0
     last_used: float = 0.0
     local_size: int = 0
+    blocked: bool = False  # 읽지 못한 곳이 있거나 .nosync 내용이 들어 있음
 
 
 @dataclass
@@ -670,6 +685,7 @@ class ScanResult:
     unsynced: int = 0
     maybe_dups: List[List[Item]] = field(default_factory=list)
     dirstats: Dict[Tuple[str, str], "DirStat"] = field(default_factory=dict)
+    blocked_dirs: Set[Tuple[str, str]] = field(default_factory=set)  # (묶음 이름, 폴더 rel)
 
     def add_usage(self, root: Root, size: int, nfiles: int, local_size: int) -> None:
         slot = self.usage.setdefault((root.kind, root.label), [0, 0, 0])
@@ -787,11 +803,13 @@ def aggregate(
     while stack:
         entries = _listdir(stack.pop(), errors)
         if entries is None:
+            agg.blocked = True
             continue
         siblings = {nfc(e.name).lower() for e in entries}
         for e in entries:
             name = nfc(e.name)
             if is_unsynced_name(name):
+                agg.blocked = agg.blocked or is_local_only_name(name)
                 continue
             try:
                 if e.is_symlink():
@@ -804,6 +822,7 @@ def aggregate(
                     continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
+                agg.blocked = True
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
@@ -853,6 +872,7 @@ def _add_unit(
             unit=unit,
             origin=root.kind,
             excluded=excluded,
+            blocked=agg.blocked,
             owner_rel=owner[0],
             owner_path=owner[1],
         )
@@ -868,6 +888,7 @@ def _scan_itemized(root: Root, opts: Options, result: ScanResult, prog: Progress
         dpath, drel, dexcl = stack.pop()
         entries = _listdir(dpath, result.errors)
         if entries is None:
+            result.blocked_dirs.add((root.label, drel))
             continue
         siblings = {nfc(e.name).lower() for e in entries}
         if drel and not ("/" not in drel and drel.lower() in NO_PROJECT_TOPLEVEL):
@@ -878,12 +899,15 @@ def _scan_itemized(root: Root, opts: Options, result: ScanResult, prog: Progress
             name = nfc(e.name)
             if is_unsynced_name(name):
                 result.unsynced += 1
+                if is_local_only_name(name):
+                    result.blocked_dirs.add((root.label, drel))
                 continue
             try:
                 if e.is_symlink():
                     continue
                 isdir = e.is_dir(follow_symlinks=False)
             except OSError:
+                result.blocked_dirs.add((root.label, drel))
                 continue
             rel = name if not drel else drel + "/" + name
             excl = dexcl or is_excluded(rel, name, opts.exclude)
@@ -902,6 +926,7 @@ def _scan_itemized(root: Root, opts: Options, result: ScanResult, prog: Progress
                 st = e.stat(follow_symlinks=False)
             except OSError as err:
                 result.errors.append("%s: %s" % (e.path, err.strerror or err))
+                result.blocked_dirs.add((root.label, drel))
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
@@ -1112,7 +1137,13 @@ def folder_stats(result: ScanResult) -> Dict[Tuple[str, str], DirStat]:
                 st.mtime = max(st.mtime, it.mtime)
             st.last_used = max(st.last_used, it.last_used)
             st.local = st.local and it.local
-            st.blocked = st.blocked or it.excluded or it.keeper
+            st.blocked = st.blocked or it.excluded or it.keeper or it.blocked
+    # 다 읽지 못한 폴더, .nosync 가 든 폴더: 그 폴더와 모든 상위 폴더를 통째 후보에서 뺀다.
+    for container, rel in result.blocked_dirs:
+        while rel:
+            if (container, rel) in stats:
+                stats[(container, rel)].blocked = True
+            rel = rel.rpartition("/")[0]
     return stats
 
 
@@ -1164,10 +1195,11 @@ def expand_folder(folder: Item, result: ScanResult, opts: Options, now: float) -
     """폴더 후보를 한 단계 펼친다: 바로 아래에 있는 폴더와 파일들."""
     children: List[Item] = []
     for (container, rel), st in result.dirstats.items():
-        if container == folder.container and rel.rpartition("/")[0] == folder.rel and st.size >= opts.min_size:
+        if (container == folder.container and rel.rpartition("/")[0] == folder.rel
+                and st.size >= opts.min_size and not st.blocked):
             children.append(_folder_item(container, rel, st, now))
     for it in result.items:
-        if it.origin == "trash" or it.container != folder.container or it.owner_rel:
+        if it.origin == "trash" or it.container != folder.container or it.owner_rel or it.excluded or it.blocked:
             continue
         if it.rel.rpartition("/")[0] == folder.rel and it.size >= opts.min_size:
             it.category, it.reason = "old", "%s 동안 사용 안 함" % fmt_age(it.last_used, now)
@@ -1192,7 +1224,7 @@ def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
         if it.origin == "trash":
             mark(it, "trash", "이미 휴지통에 있음")
             continue
-        if it.excluded:
+        if it.excluded or (it.blocked and it.unit not in ("devcache", "junkdir")):
             continue
         age = now - it.last_used
         if it.unit == "junkdir" or (it.unit in ("", "bundle") and is_junk_file(it.name.lower())):
@@ -1607,13 +1639,23 @@ def current_size(path: str, opts: Options, unit: str = "") -> Tuple[int, float, 
     return st.st_size, st.st_mtime, False
 
 
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def check_entry(
     item: Item, roots: List[Root], opts: Options, protected: Set[str]
 ) -> Optional[str]:
     """지워도 되는 항목인지 마지막으로 확인한다. 문제가 있으면 이유를 돌려준다."""
-    path = item.path
-    if not os.path.isabs(path):
+    if not os.path.isabs(item.path):
         return "절대 경로가 아님"
+    path = item.path.rstrip(os.sep)
+    if os.path.basename(path) in ("", ".", ".."):
+        return "잘못된 경로"  # '폴더/..' 처럼 다른 곳을 가리키는 경로는 받지 않는다
+    item.path = path
     if not os.path.lexists(path):
         return "이미 없음"
     if os.path.islink(path):
@@ -1622,7 +1664,8 @@ def check_entry(
     root_reals = [os.path.realpath(r.path) for r in roots]
     if not any(_inside(target, rr) for rr in root_reals):
         return "iCloud 폴더 밖의 경로"
-    if target in protected or os.path.basename(target) == ".Trash":
+    # 글자만 비교하면 대소문자·자모 분리 차이로 빠져나갈 수 있어 실제로 같은 폴더인지 본다.
+    if os.path.basename(target) == ".Trash" or any(_same_file(path, keep) for keep in protected):
         return "기본 폴더는 지우지 않음"
     try:
         size, mtime, is_dir = current_size(path, opts, item.unit)
@@ -1770,43 +1813,52 @@ def execute(
     include_shared: bool = False,
     log_path: Optional[str] = None,
 ) -> List[Outcome]:
-    """선택된 항목을 처리한다. 안쪽 경로부터 처리해서 폴더와 그 안의 항목이 겹쳐도 안전하다."""
+    """선택된 항목을 처리한다.
+
+    - 안쪽 경로부터 처리해서 폴더와 그 안의 항목이 함께 선택되어도 안전하다.
+    - 검사는 각 항목을 처리하기 '직전'에 한다. 보관처럼 오래 걸리는 작업 도중에 바뀐 파일도 걸러진다.
+    """
     outcomes: List[Outcome] = []
-    todo: List[Tuple[Item, str]] = []
     protected = protected_paths(base, roots)
-    for it in sorted(entries, key=lambda i: (-i.path.count(os.sep), i.path)):
-        act = "delete" if (it.category == "trash" and action == "trash") else action
+    plan = [
+        (it, "delete" if (it.category == "trash" and action == "trash") else action)
+        for it in sorted(entries, key=lambda i: (-i.path.count(os.sep), i.path))
+    ]
+    log_file = []
+
+    def record(o: Outcome) -> None:
+        outcomes.append(o)
+        if not log_path or dry_run:
+            return
+        if not log_file:
+            os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+            log_file.append(open(log_path, "a", encoding="utf-8", errors="surrogateescape"))
+        log_file[0].write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **o.__dict__}, ensure_ascii=False) + "\n")
+        log_file[0].flush()
+
+    def ready(it: Item, act: str) -> bool:
         why = check_entry(it, roots, opts, protected)
         if why is None and it.shared is True and not include_shared:
             why = "다른 사람과 공유 중 (--include-shared 로만 처리)"
         if why is None and act == "trash" and (it.legacy_stub or it.path.endswith(".icloud")):
             why = "내려받지 않은 구형(.icloud) 항목은 휴지통 이동 불가 → archive 또는 delete 사용"
         if why:
-            outcomes.append(Outcome(it.path, max(0, it.size), act, False, why))
-        else:
-            todo.append((it, act))
-
-    log = None
-    if log_path and not dry_run and todo:
-        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
-        log = open(log_path, "a", encoding="utf-8", errors="surrogateescape")
-
-    def record(o: Outcome) -> None:
-        outcomes.append(o)
-        if log:
-            log.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **o.__dict__}, ensure_ascii=False) + "\n")
-            log.flush()
+            record(Outcome(it.path, max(0, it.size), act, False, why))
+        return why is None
 
     prog = Progress(ACTION_LABEL.get(action, action))
     try:
         if dry_run:
-            for it, act in todo:
-                record(Outcome(it.path, it.size, act, True, "미리보기"))
+            for it, act in plan:
+                if ready(it, act):
+                    record(Outcome(it.path, it.size, act, True, "미리보기"))
             return outcomes
 
-        to_trash = [it for it, act in todo if act == "trash"]
+        to_trash = [it for it, act in plan if act == "trash"]
         for start in range(0, len(to_trash), TRASH_BATCH):
-            batch = to_trash[start : start + TRASH_BATCH]
+            batch = [it for it in to_trash[start : start + TRASH_BATCH] if ready(it, "trash")]
+            if not batch:
+                continue
             failed = finder_trash([it.path for it in batch])
             for it in batch:
                 record(Outcome(it.path, it.size, "trash", it.path not in failed, failed.get(it.path, "")))
@@ -1814,16 +1866,14 @@ def execute(
             if len(failed) == len(batch) and any("1743" in m for m in failed.values()):
                 # 권한이 없으면 나머지도 전부 실패한다. 헛되이 반복하지 않는다.
                 for it in to_trash[start + TRASH_BATCH :]:
-                    record(Outcome(it.path, it.size, "trash", False, "Finder 제어 권한 없음"))
+                    record(Outcome(it.path, max(0, it.size), "trash", False, "Finder 제어 권한 없음"))
                 break
 
-        for it, act in todo:
-            if act == "trash":
+        for it, act in plan:
+            if act == "trash" or not ready(it, act):
                 continue
             try:
-                if not os.path.lexists(it.path):
-                    record(Outcome(it.path, it.size, act, False, "이미 없음"))
-                elif act == "delete":
+                if act == "delete":
                     _remove(it.path)
                     record(Outcome(it.path, it.size, act, True))
                 else:
@@ -1837,8 +1887,8 @@ def execute(
             prog.tick()
     finally:
         prog.done()
-        if log:
-            log.close()
+        for fh in log_file:
+            fh.close()
     return outcomes
 
 
