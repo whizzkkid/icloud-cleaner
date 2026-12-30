@@ -21,6 +21,7 @@ import ctypes.util
 import datetime as _dt
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -37,7 +38,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 IS_MAC = sys.platform == "darwin"
 HOME = os.path.expanduser("~")
@@ -260,19 +261,57 @@ def read_last_used_xattr(path: str) -> Optional[float]:
     return sec + (nsec / 1e9 if 0 <= nsec < 10**9 else 0.0)
 
 
+_DOWNLOAD_XATTRS = (b"com.apple.quarantine", b"com.apple.metadata:kMDItemWhereFroms")
+
+
+def has_download_mark(path: str) -> bool:
+    """인터넷에서 내려받은 파일에 macOS 가 붙여 두는 표시가 있는지."""
+    if _GETXATTR is None:
+        return False
+    raw = os.fsencode(path)
+    for name in _DOWNLOAD_XATTRS:
+        try:
+            if _GETXATTR(raw, name, None, 0, 0, _XATTR_NOFOLLOW) >= 0:
+                return True
+        except (OSError, ValueError, ctypes.ArgumentError):
+            return False
+    return False
+
+
 def is_dataless(st: os.stat_result) -> bool:
     """내용을 내려받지 않은 파일인지. stat 만으로 알 수 있어 다운로드가 일어나지 않는다."""
     return bool(getattr(st, "st_flags", 0) & SF_DATALESS)
 
 
-def parse_icloud_stub(path: str) -> Optional[Tuple[str, int]]:
+_STUB_MAX_BYTES = 64 * 1024
+
+
+def is_stub_name(name: str) -> bool:
+    return name.startswith(".") and name.endswith(".icloud") and len(name) > len("..icloud")
+
+
+def parse_icloud_stub(path: str, st: Optional[os.stat_result] = None) -> Optional[Tuple[str, int]]:
     """구형 macOS 의 '.이름.icloud' 자리표시 파일 → (실제 이름, 실제 크기)."""
     try:
+        if st is None:
+            st = os.lstat(path)
+        # 자리표시 파일은 이 Mac 에 있는 아주 작은 plist 다. 그렇지 않은 파일은 열지 않는다
+        # (내려받지 않은 파일을 열면 다운로드가 시작된다).
+        if not stat.S_ISREG(st.st_mode) or is_dataless(st) or st.st_size > _STUB_MAX_BYTES:
+            return None
         with open(path, "rb") as fh:
             info = plistlib.load(fh)
         name = info.get("NSURLNameKey")
         size = info.get("NSURLFileSizeKey")
-        if isinstance(name, str) and isinstance(size, int):
+        # 이름은 같은 폴더 안의 파일 이름이어야 한다. 다른 곳을 가리키는 값은 믿지 않는다.
+        if (
+            isinstance(name, str)
+            and isinstance(size, int)
+            and size >= 0
+            and name not in ("", ".", "..")
+            and "/" not in name
+            and "\x00" not in name
+        ):
             return name, size
     except Exception:
         pass
@@ -357,21 +396,46 @@ def find_flagged_paths(root_paths: Sequence[str], key: str = "NSURLUbiquitousIte
     return found
 
 
+# 한 묶음을 Finder 에 한 번에 부탁한다 (확인 창이 뜨더라도 묶음마다 한 번).
+# 한꺼번에 옮기지 못하면 하나씩 다시 시도한다. 이미 옮겨진 것은 경로가 없어져 건너뛰게 된다.
 _AS_TRASH = """
 on run argv
     set failed to ""
+    set okPaths to {}
+    set okItems to {}
     repeat with p in argv
         set thePath to (contents of p) as text
         try
             set theItem to (POSIX file thePath) as alias
-            tell application "Finder" to delete theItem
+            set end of okItems to theItem
+            set end of okPaths to thePath
         on error errMsg number errNum
             set failed to failed & thePath & tab & (errNum as text) & tab & errMsg & linefeed
         end try
     end repeat
-    return failed
+    if (count of okItems) is 0 then return "#none" & linefeed & failed
+    try
+        with timeout of 1500 seconds
+            tell application "Finder" to delete okItems
+        end timeout
+        return "#list" & linefeed & failed
+    end try
+    repeat with q in okPaths
+        set thePath to (contents of q) as text
+        try
+            set theItem to (POSIX file thePath) as alias
+            with timeout of 600 seconds
+                tell application "Finder" to delete theItem
+            end timeout
+        on error errMsg number errNum
+            set failed to failed & thePath & tab & (errNum as text) & tab & errMsg & linefeed
+        end try
+    end repeat
+    return "#single" & linefeed & failed
 end run
 """
+
+TRASH_MODES: List[str] = []  # 시험용: 마지막 요청들이 어떤 방식으로 처리됐는지 (#list / #single / #none)
 
 
 def finder_trash(paths: Sequence[str]) -> Dict[str, str]:
@@ -391,6 +455,9 @@ def finder_trash(paths: Sequence[str]) -> Dict[str, str]:
         return {p: "osascript 실행 실패: %s" % err for p in paths}
     reasons: Dict[str, str] = {}
     for line in (proc.stdout or "").splitlines():
+        if line.startswith("#") and "\t" not in line:
+            TRASH_MODES.append(line)
+            continue
         parts = line.split("\t")
         if len(parts) >= 3:
             reasons[parts[0]] = "%s (%s)" % (parts[2], parts[1])
@@ -428,6 +495,8 @@ KIND_EXTS: List[Tuple[str, Set[str]]] = [
 EXT_KIND = {ext: kind for kind, exts in KIND_EXTS for ext in exts}
 
 INSTALLER_EXTS = set("dmg pkg mpkg iso exe msi apk ipa xip deb rpm appimage".split())
+# 디스크 이미지는 직접 만든 보관함(암호화 이미지 등)일 수도 있다. 내려받은 것일 때만 설치 파일로 본다.
+DISK_IMAGE_EXTS = {"dmg", "iso"}
 IMAGE_VIDEO_EXTS = set("png jpg jpeg heic tiff gif pdf mov mp4".split())
 
 JUNK_EXTS = set("crdownload part partial download opdownload temp swp swo".split())
@@ -546,8 +615,8 @@ def is_unsynced_name(name: str) -> bool:
 
 
 def is_local_only_name(name: str) -> bool:
-    """사용자가 일부러 iCloud 에 올리지 않고 이 Mac 에만 둔 것. 지우면 어디에도 남지 않는다."""
-    return ".nosync" in name.lower()
+    """iCloud 에 올라가지 않아 이 Mac 에만 있는 것 (.nosync, tmp, *.tmp). 지우면 어디에도 남지 않는다."""
+    return is_unsynced_name(name) and name.lower() != ".ds_store"
 
 
 def is_junk_file(low_name: str) -> bool:
@@ -622,6 +691,14 @@ class Root:
     label: str
     path: str
     kind: str  # "drive" | "app" | "trash"
+    prefix: str = ""  # 이 폴더가 iCloud Drive 안에서 보이는 자리 (예: ~/Desktop → "Desktop")
+    real: str = ""  # 심볼릭 링크를 푼 실제 경로 (필요할 때 채운다)
+
+
+def real_root(root: Root) -> str:
+    if not root.real:
+        root.real = os.path.realpath(root.path)
+    return root.real
 
 
 @dataclass
@@ -642,6 +719,11 @@ class Item:
     blocked: bool = False  # 안을 다 확인하지 못했거나 .nosync 내용이 들어 있어 통째로 지우면 안 됨
     owner_rel: str = ""  # 프로젝트에서 따로 떼어 낸 캐시 폴더라면 그 프로젝트의 rel / path
     owner_path: str = ""
+    # 중복 파일이라면 남겨 둘 원본. 지우기 직전에 원본이 그대로인지 다시 확인한다.
+    keeper_path: str = ""
+    keeper_size: int = -1
+    keeper_mtime: float = -1.0
+    problem: str = ""  # plan 파일에서 읽은 줄에 문제가 있으면 그 이유 (이 항목은 처리하지 않는다)
     # 분류 결과
     category: str = ""
     reason: str = ""
@@ -676,7 +758,8 @@ class Agg:
     mtime: float = 0.0
     last_used: float = 0.0
     local_size: int = 0
-    blocked: bool = False  # 읽지 못한 곳이 있거나 .nosync 내용이 들어 있음
+    blocked: bool = False  # 읽지 못한 곳이 있거나, iCloud 에 올라가지 않는 내용(.nosync·tmp)이 들어 있음
+    excluded: bool = False  # --exclude 에 걸리는 것이 안에 들어 있음
 
 
 @dataclass
@@ -737,6 +820,13 @@ def discover_roots(custom_root: Optional[str]) -> Tuple[str, List[Root]]:
     roots: List[Root] = []
     if os.path.isdir(drive):
         roots.append(Root("iCloud Drive", drive, "drive"))
+        # '데스크탑 및 문서 폴더' 동기화를 켜면 iCloud Drive 안의 Desktop·Documents 가
+        # 홈 폴더를 가리키는 링크일 수 있다. 그때는 홈 폴더 쪽을 iCloud Drive 의 일부로 본다.
+        for name in ("Desktop", "Documents"):
+            link, home_dir = os.path.join(drive, name), os.path.join(HOME, name)
+            if (os.path.islink(link) and os.path.isdir(home_dir) and not os.path.islink(home_dir)
+                    and os.path.realpath(link) == os.path.realpath(home_dir)):
+                roots.append(Root("iCloud Drive", home_dir, "drive", prefix=name))
     for trash in (os.path.join(base, ".Trash"), os.path.join(drive, ".Trash")):
         if os.path.isdir(trash) and not os.path.islink(trash):
             roots.append(Root("휴지통", trash, "trash"))
@@ -765,8 +855,8 @@ def file_facts(path: str, name: str, st: os.stat_result, opts: Options) -> _Fact
     size = st.st_size
     local = not is_dataless(st)
     stub_name = ""
-    if name.startswith(".") and name.endswith(".icloud"):
-        info = parse_icloud_stub(path)
+    if is_stub_name(name):
+        info = parse_icloud_stub(path, st)
         if info:
             stub_name, size = info
             local = False
@@ -796,17 +886,23 @@ def aggregate(
     errors: List[str],
     extract_devcache: bool = False,
     prog: Optional[Progress] = None,
+    rel: Optional[str] = None,
 ) -> Tuple[Agg, List[str]]:
-    """폴더 하나를 통째로 합산한다. extract_devcache 면 개발 캐시 폴더는 따로 돌려준다."""
+    """폴더 하나를 통째로 합산한다. extract_devcache 면 개발 캐시 폴더는 따로 돌려준다.
+
+    rel(묶음 안에서의 상대 경로)을 주면 --exclude 에 걸리는 것이 안에 있는지도 본다.
+    """
     agg = Agg()
     extracted: List[str] = []
+    patterns = opts.exclude if rel is not None else []
     try:
         own_mtime = os.lstat(path).st_mtime
     except OSError:
         own_mtime = 0.0
-    stack = [path]
+    stack = [(path, rel or "")]
     while stack:
-        entries = _listdir(stack.pop(), errors)
+        dpath, drel = stack.pop()
+        entries = _listdir(dpath, errors)
         if entries is None:
             agg.blocked = True
             continue
@@ -816,14 +912,17 @@ def aggregate(
             if is_unsynced_name(name):
                 agg.blocked = agg.blocked or is_local_only_name(name)
                 continue
+            erel = drel + "/" + name
             try:
                 if e.is_symlink():
                     continue
                 if e.is_dir(follow_symlinks=False):
                     if extract_devcache and is_devcache_dir(name.lower(), e.path, siblings):
                         extracted.append(e.path)
-                    else:
-                        stack.append(e.path)
+                        continue
+                    if patterns and is_excluded(erel, name, patterns):
+                        agg.excluded = True
+                    stack.append((e.path, erel))
                     continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
@@ -831,6 +930,8 @@ def aggregate(
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
+            if patterns and is_excluded(erel, name, patterns):
+                agg.excluded = True
             f = file_facts(e.path, name, st, opts)
             agg.size += f.size
             agg.nfiles += 1
@@ -848,7 +949,8 @@ def aggregate(
 
 
 def _rel_to(root: Root, path: str) -> str:
-    return nfc(os.path.relpath(path, root.path)).replace(os.sep, "/")
+    rel = nfc(os.path.relpath(path, root.path)).replace(os.sep, "/")
+    return root.prefix + "/" + rel if root.prefix else rel
 
 
 def _add_unit(
@@ -862,7 +964,8 @@ def _add_unit(
     prog: Progress,
     owner: Tuple[str, str] = ("", ""),
 ) -> None:
-    agg, extracted = aggregate(path, opts, result.errors, extract_devcache=(unit == "project"), prog=prog)
+    agg, extracted = aggregate(path, opts, result.errors, extract_devcache=(unit == "project"),
+                               prog=prog, rel=rel)
     result.items.append(
         Item(
             path=path,
@@ -876,7 +979,7 @@ def _add_unit(
             nfiles=agg.nfiles,
             unit=unit,
             origin=root.kind,
-            excluded=excluded,
+            excluded=excluded or agg.excluded,
             blocked=agg.blocked,
             owner_rel=owner[0],
             owner_path=owner[1],
@@ -884,11 +987,14 @@ def _add_unit(
     )
     result.add_usage(root, agg.size, agg.nfiles, agg.local_size)
     for sub in extracted:
-        _add_unit(root, sub, _rel_to(root, sub), "devcache", excluded, opts, result, prog, owner=(rel, path))
+        sub_rel = _rel_to(root, sub)
+        sub_excl = excluded or is_excluded(sub_rel, sub_rel.rsplit("/", 1)[-1], opts.exclude)
+        _add_unit(root, sub, sub_rel, "devcache", sub_excl, opts, result, prog, owner=(rel, path))
 
 
 def _scan_itemized(root: Root, opts: Options, result: ScanResult, prog: Progress) -> None:
-    stack: List[Tuple[str, str, bool]] = [(root.path, "", False)]
+    start_excl = bool(root.prefix) and is_excluded(root.prefix, root.prefix, opts.exclude)
+    stack: List[Tuple[str, str, bool]] = [(root.path, root.prefix, start_excl)]
     while stack:
         dpath, drel, dexcl = stack.pop()
         entries = _listdir(dpath, result.errors)
@@ -1157,7 +1263,7 @@ def _folder_item(container: str, rel: str, st: DirStat, now: float) -> Item:
         path=st.path, container=container, rel=rel, size=st.size, mtime=st.mtime,
         last_used=st.last_used, local=st.local, is_dir=True, nfiles=st.nfiles, unit="folder",
         origin=st.origin, category="old",
-        reason="폴더 전체가 %s 동안 변화 없음" % fmt_age(st.last_used, now),
+        reason="폴더 안의 모든 파일을 %s 동안 사용 안 함" % fmt_age(st.last_used, now),
     )
 
 
@@ -1215,6 +1321,16 @@ def expand_folder(folder: Item, result: ScanResult, opts: Options, now: float) -
     return children
 
 
+def _is_installer(item: Item) -> bool:
+    if item.ext not in DISK_IMAGE_EXTS:
+        return True
+    # 디스크 이미지: Downloads 안에 있거나 '내려받은 파일' 표시가 있을 때만 설치 파일로 본다.
+    # 아니면 '오래된 항목' 규칙만 적용된다 (자동으로 고르지 않는 등급).
+    if "downloads" in [p.lower() for p in item.rel.split("/")[:-1]]:
+        return True
+    return has_download_mark(item.path)
+
+
 def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
     """스캔한 항목에 분류를 붙이고, 정리 후보만 돌려준다."""
     cands: List[Item] = []
@@ -1226,6 +1342,7 @@ def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
 
     for it in result.items:
         it.category, it.reason, it.keeper, it.selected = "", "", False, False
+        it.keeper_path, it.keeper_size, it.keeper_mtime = "", -1, -1.0
         if it.origin == "trash":
             mark(it, "trash", "이미 휴지통에 있음")
             continue
@@ -1240,7 +1357,7 @@ def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
             if it.size >= DEVCACHE_MIN_SIZE:
                 mark(it, "devcache", "다시 설치·빌드하면 생기는 폴더")
             continue
-        if it.ext in INSTALLER_EXTS and it.unit in ("", "bundle"):
+        if it.ext in INSTALLER_EXTS and it.unit in ("", "bundle") and _is_installer(it):
             if age >= INSTALLER_MIN_AGE and it.size >= opts.min_size:
                 mark(it, "installer", "설치 파일 · %s 동안 사용 안 함" % fmt_age(it.last_used, now))
                 continue
@@ -1253,6 +1370,7 @@ def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
             keeper.keeper = True  # 원본은 이번 실행에서 다른 후보로도 올리지 않는다
             for dup in group[1:]:
                 mark(dup, "duplicate", "'%s' 와 내용이 같음" % keeper.display)
+                dup.keeper_path, dup.keeper_size, dup.keeper_mtime = keeper.path, keeper.size, keeper.mtime
 
     shot_age = min(opts.days, SCREENSHOT_MAX_DAYS) * DAY
     old_age = opts.days * DAY
@@ -1269,7 +1387,7 @@ def classify(result: ScanResult, opts: Options, now: float) -> List[Item]:
             mark(it, "screenshot", "스크린샷/화면 기록 · %s 전" % fmt_age(it.last_used, now))
         elif age >= old_age and it.size >= opts.min_size:
             if it.unit == "project":
-                mark(it, "old", "프로젝트 폴더 전체가 %s 동안 변화 없음" % fmt_age(it.last_used, now))
+                mark(it, "old", "프로젝트 폴더 · 안의 모든 파일을 %s 동안 사용 안 함" % fmt_age(it.last_used, now))
             else:
                 mark(it, "old", "%s 동안 사용 안 함" % fmt_age(it.last_used, now))
 
@@ -1427,6 +1545,9 @@ def print_report(
 
     out(bold("iCloud 정리 도우미 — 분석 결과") + dim("  (아무것도 지우지 않았습니다)"))
     out("  살펴본 곳   : %s" % result.base)
+    for r in result.roots:
+        if r.prefix:  # iCloud 에 동기화되는 홈 폴더의 데스크탑·문서
+            out("                %s  (iCloud Drive 의 %s)" % (r.path, r.prefix))
     out("  전체        : 파일 %s개 · %s" % (format(nfiles, ","), bold(fmt_size(total))))
     out("  이 Mac 에 내려받아 둔 양 : %s · 클라우드에만 있는 양 : %s" % (fmt_size(local), fmt_size(total - local)))
     if quota is not None:
@@ -1527,7 +1648,8 @@ def print_report(
 # plan 파일 (CSV)
 # ──────────────────────────────────────────────────────────────────────────
 
-PLAN_COLUMNS = ["선택", "분류", "크기", "마지막 사용", "위치", "공유", "이유", "경로", "bytes", "mtime", "폴더"]
+PLAN_COLUMNS = ["선택", "분류", "크기", "마지막 사용", "위치", "공유", "이유", "경로", "bytes", "mtime", "폴더",
+                "원본", "원본bytes", "원본mtime"]
 _SELECT_MARKS = {"x", "o", "y", "yes", "1", "v", "✓", "삭제", "선택"}
 
 
@@ -1550,38 +1672,68 @@ def write_plan(path: str, cands: List[Item]) -> None:
                 it.size,
                 int(it.mtime),
                 (it.unit or "dir") if it.is_dir else "",
+                it.keeper_path,
+                it.keeper_size if it.keeper_path else "",
+                int(it.keeper_mtime) if it.keeper_path else "",
             ])
+
+
+def _plan_rows(path: str) -> List[Dict[str, str]]:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as err:
+        raise CleanerError("plan 파일을 열 수 없습니다: %s" % (err.strerror or err))
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data:
+        raise CleanerError("plan 파일이 CSV 가 아닌 형식(UTF-16 등)으로 저장되어 있습니다. 'CSV UTF-8' 로 저장해 주세요.")
+    # 우리가 쓴 파일에는 BOM 이 있다. Excel 에서 일반 CSV 로 다시 저장하면 CP949 가 될 수 있다.
+    # 깨진 파일 이름(surrogateescape)까지 살려서 읽는 것은 마지막에 시도한다.
+    if data.startswith(b"\xef\xbb\xbf"):
+        tries = [("utf-8-sig", "surrogateescape")]
+    else:
+        tries = [("utf-8", "strict"), ("cp949", "strict"), ("utf-8", "surrogateescape")]
+    for enc, errors in tries:
+        try:
+            reader = csv.DictReader(io.StringIO(data.decode(enc, errors), newline=""))
+            rows = list(reader)
+        except (UnicodeDecodeError, csv.Error):
+            continue
+        fields = reader.fieldnames or []
+        if "선택" in fields and "경로" in fields:  # 글자가 깨진 채 읽혔다면 열 이름이 맞지 않는다
+            return rows
+    raise CleanerError("plan 파일을 읽을 수 없습니다. '선택'·'경로' 열이 있는 UTF-8 CSV 여야 합니다.")
+
+
+def _plan_number(text: Optional[str]) -> float:
+    value = float((text or "").strip())
+    if not 0 <= value < 1e15:  # NaN 도 여기서 걸린다
+        raise ValueError(text)
+    return value
 
 
 def read_plan(path: str) -> List[Item]:
     """plan 파일에서 '선택' 칸이 채워진 줄만 읽는다."""
-    raw = None
-    # Excel 에서 고쳐 저장하면 CP949 가 될 수 있다. 마지막 시도는 깨진 파일 이름까지 살려서 읽는다.
-    for enc, errors in (("utf-8-sig", "strict"), ("cp949", "strict"), ("utf-8-sig", "surrogateescape")):
-        try:
-            with open(path, newline="", encoding=enc, errors=errors) as fh:
-                raw = list(csv.DictReader(fh))
-            break
-        except UnicodeDecodeError:
-            continue
-        except OSError as err:
-            raise CleanerError("plan 파일을 열 수 없습니다: %s" % err)
-    if raw is None:
-        raise CleanerError("plan 파일의 글자 인코딩을 알 수 없습니다. UTF-8 CSV 로 저장해 주세요.")
-    if raw and ("선택" not in raw[0] or "경로" not in raw[0]):
-        raise CleanerError("plan 파일에 '선택' 과 '경로' 열이 있어야 합니다.")
     items: List[Item] = []
-    for row in raw:
+    for row in _plan_rows(path):
         if (row.get("선택") or "").strip().lower() not in _SELECT_MARKS:
             continue
-        p = (row.get("경로") or "").strip()
-        if not p:
+        p = row.get("경로") or ""  # 이름 앞뒤의 공백도 이름의 일부다. 다듬지 않는다.
+        if not p.strip():
             continue
+        problem = ""
         try:
-            size = int(row.get("bytes") or -1)
-            mtime = float(row.get("mtime") or -1)
+            size, mtime = int(_plan_number(row.get("bytes"))), _plan_number(row.get("mtime"))
         except ValueError:
+            # 크기·수정시각을 모르면 '스캔한 뒤에 바뀌었는지' 확인할 수 없다. 확인 없이 지우지 않는다.
             size, mtime = -1, -1.0
+            problem = "plan 의 bytes·mtime 값을 읽을 수 없음 (다시 scan 하세요)"
+        keeper = row.get("원본") or ""
+        ksize, kmtime = -1, -1.0
+        if keeper.strip():
+            try:
+                ksize, kmtime = int(_plan_number(row.get("원본bytes"))), _plan_number(row.get("원본mtime"))
+            except ValueError:
+                problem = problem or "plan 의 원본 정보를 읽을 수 없음 (다시 scan 하세요)"
         shared = {"공유": True, "모름": None}.get((row.get("공유") or "").strip(), False)
         unit = (row.get("폴더") or "").strip()
         items.append(Item(
@@ -1590,6 +1742,8 @@ def read_plan(path: str) -> List[Item]:
             is_dir=bool(unit), unit="" if unit == "dir" else unit,
             category=(row.get("분류") or "").strip(), reason=row.get("이유") or "",
             selected=True, shared=shared,
+            keeper_path=keeper if keeper.strip() else "", keeper_size=ksize, keeper_mtime=kmtime,
+            problem=problem,
         ))
     return items
 
@@ -1624,25 +1778,24 @@ def _real_target(path: str) -> str:
 def protected_paths(base: str, roots: List[Root]) -> Set[str]:
     keep = {os.path.realpath(base)}
     for r in roots:
-        real = os.path.realpath(r.path)
+        real = real_root(r)
         keep.add(real)
         if r.kind == "drive":
             keep.update(os.path.join(real, n) for n in ("Desktop", "Documents", "Downloads"))
     return keep
 
 
-def current_size(path: str, opts: Options, unit: str = "") -> Tuple[int, float, bool]:
-    """지금의 (크기, 수정시각, 폴더인지). 스캔 때와 같은 방식으로 센다."""
+def current_size(path: str, opts: Options, unit: str = "") -> Tuple[int, float, bool, bool]:
+    """지금의 (크기, 수정시각, 폴더인지, 통째로 지우면 안 되는지). 스캔 때와 같은 방식으로 센다."""
     st = os.lstat(path)
     if stat.S_ISDIR(st.st_mode):
         agg, _ = aggregate(path, opts, [], extract_devcache=(unit == "project"))
-        return agg.size, agg.mtime, True
-    name = os.path.basename(path)
-    if name.startswith(".") and name.endswith(".icloud"):
-        info = parse_icloud_stub(path)
+        return agg.size, agg.mtime, True, agg.blocked
+    if is_stub_name(os.path.basename(path)):
+        info = parse_icloud_stub(path, st)
         if info:
-            return info[1], st.st_mtime, False
-    return st.st_size, st.st_mtime, False
+            return info[1], st.st_mtime, False, False
+    return st.st_size, st.st_mtime, False, False
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -1652,10 +1805,28 @@ def _same_file(a: str, b: str) -> bool:
         return False
 
 
+def check_keeper(item: Item) -> Optional[str]:
+    """중복 파일을 지우기 직전에, 남겨 둘 원본이 스캔 때 그대로 있는지 확인한다."""
+    if not item.keeper_path or item.keeper_size < 0:
+        return "남길 원본 정보가 없음 (다시 scan 하세요)"
+    try:
+        st = os.lstat(item.keeper_path)
+    except OSError:
+        return "남길 원본이 없어짐 → 지우지 않음"
+    if (not stat.S_ISREG(st.st_mode) or st.st_size != item.keeper_size
+            or int(st.st_mtime) != int(item.keeper_mtime)):
+        return "남길 원본이 바뀜 → 지우지 않음 (다시 scan 하세요)"
+    if _same_file(item.keeper_path, item.path):
+        return "남길 원본과 같은 파일"
+    return None
+
+
 def check_entry(
     item: Item, roots: List[Root], opts: Options, protected: Set[str]
 ) -> Optional[str]:
     """지워도 되는 항목인지 마지막으로 확인한다. 문제가 있으면 이유를 돌려준다."""
+    if item.problem:
+        return item.problem
     if not os.path.isabs(item.path):
         return "절대 경로가 아님"
     path = item.path.rstrip(os.sep)
@@ -1667,22 +1838,27 @@ def check_entry(
     if os.path.islink(path):
         return "심볼릭 링크는 건드리지 않음"
     target = _real_target(path)
-    root_reals = [os.path.realpath(r.path) for r in roots]
-    if not any(_inside(target, rr) for rr in root_reals):
+    root = _root_of(path, roots)
+    if root is None:
         return "iCloud 폴더 밖의 경로"
     # 글자만 비교하면 대소문자·자모 분리 차이로 빠져나갈 수 있어 실제로 같은 폴더인지 본다.
     if os.path.basename(target) == ".Trash" or any(_same_file(path, keep) for keep in protected):
         return "기본 폴더는 지우지 않음"
     try:
-        size, mtime, is_dir = current_size(path, opts, item.unit)
+        size, mtime, is_dir, blocked = current_size(path, opts, item.unit)
     except OSError as err:
         return "읽을 수 없음: %s" % (err.strerror or err)
-    if item.size >= 0 and size != item.size:
+    if size != item.size:
         return "스캔한 뒤에 내용이 바뀜 (다시 scan 하세요)"
-    if item.mtime >= 0 and int(mtime) != int(item.mtime):
+    if int(mtime) != int(item.mtime):
         return "스캔한 뒤에 수정됨 (다시 scan 하세요)"
-    if item.size < 0:
-        item.size = size
+    # 스캔 때와 같은 기준: 다시 만들 수 있는 폴더와 이미 휴지통에 있는 것만 예외.
+    if blocked and item.unit not in ("devcache", "junkdir") and root.kind != "trash":
+        return "안을 다 확인할 수 없거나 이 Mac 에만 있는 내용(.nosync·tmp)이 들어 있음"
+    if item.category == "duplicate" or item.keeper_path:
+        why = check_keeper(item)
+        if why:
+            return why
     item.is_dir = is_dir
     return None
 
@@ -1691,7 +1867,8 @@ def check_archive_dir(archive_dir: str, base: str, roots: List[Root]) -> str:
     dest = os.path.abspath(os.path.expanduser(archive_dir))
     real = os.path.realpath(dest)
     base_real = os.path.realpath(base)
-    if real == base_real or _inside(real, base_real):
+    inside_root = any(real == real_root(r) or _inside(real, real_root(r)) for r in roots)
+    if real == base_real or _inside(real, base_real) or inside_root:
         raise CleanerError("보관 폴더가 iCloud 안에 있습니다. iCloud 밖(예: 외장 디스크)을 지정하세요: %s" % dest)
     for r in roots:
         if r.kind != "drive" or r.path != os.path.join(MOBILE_DOCS, CLOUD_DOCS):
@@ -1721,7 +1898,7 @@ def _download_legacy_stub(stub_path: str, timeout: int = 600) -> Optional[str]:
     info = parse_icloud_stub(stub_path)
     if not info:
         return None
-    real = os.path.join(os.path.dirname(stub_path), info[0])
+    real = os.path.join(os.path.dirname(stub_path), info[0])  # 이름에 '/' 가 없음은 위에서 확인했다
     try:
         subprocess.run(["brctl", "download", real], capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -1767,34 +1944,89 @@ def _copy_tree(src: str, dst: str) -> None:
         pass
 
 
+DITTO = "/usr/bin/ditto"
+
+
+def _copy_item(src: str, dst: str) -> None:
+    """파일이나 폴더를 dst(아직 없는 경로)로 복사한다.
+
+    macOS 에서는 ditto 를 쓴다. Finder 태그·메모 같은 확장 속성과 리소스 포크까지 옮겨 준다.
+    """
+    if IS_MAC and os.path.exists(DITTO):
+        proc = subprocess.run([DITTO, src, dst], capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            lines = (proc.stderr or "").strip().splitlines()
+            raise OSError("복사 실패: %s" % (lines[-1] if lines else "ditto 오류 %d" % proc.returncode))
+    elif os.path.isdir(src):
+        _copy_tree(src, dst)
+    else:
+        _copy_file(src, dst)
+
+
+def _tree_facts(path: str) -> Tuple[int, int, bool]:
+    """(실제 바이트 합, 파일 수, 구형 자리표시 파일이 있는지). 보관 복사본을 확인할 때 쓴다.
+
+    자리표시 파일을 '실제 크기'로 환산하지 않고 디스크에 있는 그대로 센다.
+    '._이름' 은 macOS 가 다른 형식의 디스크에 속성을 적어 두는 파일이라 세지 않는다.
+    """
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size, 1, False
+    total, count, stubs = 0, 0, False
+    stack = [path]
+    while stack:
+        with os.scandir(stack.pop()) as it:
+            entries = list(it)
+        for e in entries:
+            if e.is_symlink():
+                continue
+            if e.is_dir(follow_symlinks=False):
+                stack.append(e.path)
+                continue
+            if e.name.startswith("._"):
+                continue
+            est = e.stat(follow_symlinks=False)
+            if not stat.S_ISREG(est.st_mode):
+                continue
+            total += est.st_size
+            count += 1
+            if is_stub_name(e.name) and parse_icloud_stub(e.path, est):
+                stubs = True
+    return total, count, stubs
+
+
 def _archive_one(item: Item, dest_root: str, root: Root, opts: Options) -> str:
     """복사 → 크기 확인 → 원본 삭제. 복사본 경로를 돌려준다."""
     src = item.path
-    if item.legacy_stub or (os.path.basename(src).startswith(".") and src.endswith(".icloud")):
+    if item.legacy_stub or is_stub_name(os.path.basename(src)):
         real = _download_legacy_stub(src)
         if not real:
             raise OSError("iCloud 에서 내려받지 못했습니다")
         src = real
-    rel = os.path.relpath(src, root.path)
-    dest = _unique_dest(os.path.join(dest_root, root.label.replace("/", "_").replace(":", ""), rel))
+    before = _tree_facts(src)
+    if before[2]:
+        # 자리표시 파일만 복사하고 원본을 지우면 실제 내용은 어디에도 남지 않는다.
+        raise OSError("내려받지 않은 구형(.icloud) 항목이 들어 있어 보관할 수 없음 → Finder 에서 먼저 내려받으세요")
+    rel = os.path.relpath(_real_target(src), real_root(root))
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        raise OSError("보관 위치를 정할 수 없습니다")
+    dest = _unique_dest(os.path.join(dest_root, root.label.replace("/", "_").replace(":", ""), root.prefix, rel))
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
-        if os.path.isdir(src):
-            _copy_tree(src, dest)
-            before, _ = aggregate(src, opts, [])
-            after, _ = aggregate(dest, opts, [])
-            same = (before.size, before.nfiles) == (after.size, after.nfiles)
-        else:
-            _copy_file(src, dest)
-            same = os.path.getsize(dest) == os.path.getsize(src)
-        if not same:
-            raise OSError("복사본 크기가 원본과 다릅니다")
+        _copy_item(src, dest)
+        if _tree_facts(dest)[:2] != before[:2] or _tree_facts(src)[:2] != before[:2]:
+            raise OSError("복사본이 원본과 다릅니다 (복사하는 동안 바뀌었을 수 있음)")
     except BaseException:
         # 실패하거나 중간에 멈추면(Ctrl-C 포함) 반쪽짜리 복사본을 치우고 원본은 그대로 둔다.
         if os.path.lexists(dest):
             _remove(dest)
         raise
-    _remove(src)
+    try:
+        _remove(src)
+    except OSError as err:
+        left = OSError("복사본은 만들었지만 원본을 다 지우지 못함: %s" % (err.strerror or err))
+        left.dest = dest  # type: ignore[attr-defined]
+        raise left
     return dest
 
 
@@ -1802,8 +2034,8 @@ def _root_of(path: str, roots: List[Root]) -> Optional[Root]:
     target = _real_target(path)
     best: Optional[Root] = None
     for r in roots:
-        real = os.path.realpath(r.path)
-        if _inside(target, real) and (best is None or len(real) > len(os.path.realpath(best.path))):
+        real = real_root(r)
+        if _inside(target, real) and (best is None or len(real) > len(real_root(best))):
             best = r
     return best
 
@@ -1826,24 +2058,45 @@ def execute(
     """
     outcomes: List[Outcome] = []
     protected = protected_paths(base, roots)
-    plan = [
-        (it, "delete" if (it.category == "trash" and action == "trash") else action)
-        for it in sorted(entries, key=lambda i: (-i.path.count(os.sep), i.path))
-    ]
+
+    def act_for(it: Item) -> str:
+        # 이미 iCloud 휴지통에 있는 것은 '휴지통으로 이동' 대신 그 자리에서 지운다.
+        # plan 파일의 '분류' 글자가 아니라 실제 위치로 판단한다.
+        root = _root_of(it.path, roots)
+        return "delete" if (action == "trash" and root is not None and root.kind == "trash") else action
+
+    plan = [(it, act_for(it)) for it in sorted(entries, key=lambda i: (-i.path.count(os.sep), i.path))]
+    chosen_paths = {it.path.rstrip(os.sep) for it in entries}
     log_file = []
+    log_broken = []
 
     def record(o: Outcome) -> None:
         outcomes.append(o)
-        if not log_path or dry_run:
+        if not log_path or dry_run or log_broken:
             return
-        if not log_file:
-            os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
-            log_file.append(open(log_path, "a", encoding="utf-8", errors="surrogateescape"))
-        log_file[0].write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **o.__dict__}, ensure_ascii=False) + "\n")
-        log_file[0].flush()
+        try:
+            if not log_file:
+                os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+                log_file.append(open(log_path, "a", encoding="utf-8", errors="surrogateescape"))
+            log_file[0].write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **o.__dict__}, ensure_ascii=False) + "\n")
+            log_file[0].flush()
+        except OSError as err:
+            # 기록을 못 남겨도 진행 중인 작업을 반쯤 한 채로 멈추지는 않는다.
+            log_broken.append(True)
+            sys.stderr.write(safe_text("\n경고: 기록 파일에 쓰지 못했습니다 (%s)\n" % (err.strerror or err)))
+
+    def keeper_doomed(it: Item) -> bool:
+        probe = it.keeper_path.rstrip(os.sep)
+        while len(probe) > 1:
+            if probe in chosen_paths:
+                return True
+            probe = os.path.dirname(probe)
+        return False
 
     def ready(it: Item, act: str) -> bool:
         why = check_entry(it, roots, opts, protected)
+        if why is None and it.keeper_path and keeper_doomed(it):
+            why = "남길 원본도 함께 선택되어 있음 → 지우지 않음"
         if why is None and it.shared is True and not include_shared:
             why = "다른 사람과 공유 중 (--include-shared 로만 처리)"
         if why is None and act == "trash" and (it.legacy_stub or it.path.endswith(".icloud")):
@@ -1875,8 +2128,23 @@ def execute(
                     record(Outcome(it.path, max(0, it.size), "trash", False, "Finder 제어 권한 없음"))
                 break
 
-        for it, act in plan:
-            if act == "trash" or not ready(it, act):
+        order = plan
+        if action == "archive":
+            # 보관은 바깥쪽 폴더부터: 프로젝트와 그 안의 캐시 폴더를 함께 고르면 한 덩어리로 옮겨진다.
+            order = sorted(plan, key=lambda pa: (pa[0].path.count(os.sep), pa[0].path))
+        moved: List[Tuple[str, str, str]] = []  # 통째로 보관한 폴더: (원래 경로, 복사본, 종류)
+        for it, act in order:
+            if act == "trash":
+                continue
+            if act == "archive":
+                parent = next((m for m in moved if it.path.startswith(m[0] + os.sep)), None)
+                if parent:
+                    # 프로젝트의 크기에는 따로 떼어 낸 캐시가 빠져 있으므로 여기서 더한다.
+                    size = max(0, it.size) if parent[2] == "project" else 0
+                    inner = os.path.join(parent[1], os.path.relpath(it.path, parent[0]))
+                    record(Outcome(it.path, size, act, True, "상위 폴더와 함께 보관됨", dest=inner))
+                    continue
+            if not ready(it, act):
                 continue
             try:
                 if act == "delete":
@@ -1888,8 +2156,11 @@ def execute(
                         raise OSError("보관 위치를 정할 수 없습니다")
                     dest = _archive_one(it, archive_dir, root, opts)
                     record(Outcome(it.path, it.size, act, True, dest=dest))
+                    if it.is_dir:
+                        moved.append((it.path, dest, it.unit))
             except OSError as err:
-                record(Outcome(it.path, it.size, act, False, str(err.strerror or err)))
+                record(Outcome(it.path, it.size, act, False, str(err.strerror or err),
+                               dest=getattr(err, "dest", "")))
             prog.tick()
     finally:
         prog.done()
@@ -1898,7 +2169,9 @@ def execute(
     return outcomes
 
 
-def print_outcomes(outcomes: List[Outcome], action: str, dry_run: bool, log_path: Optional[str]) -> None:
+def print_outcomes(
+    outcomes: List[Outcome], action: str, dry_run: bool, log_path: Optional[str], archive_dir: Optional[str] = None
+) -> None:
     done = [o for o in outcomes if o.ok]
     failed = [o for o in outcomes if not o.ok]
     width = term_width()
@@ -1922,6 +2195,8 @@ def print_outcomes(outcomes: List[Outcome], action: str, dry_run: bool, log_path
             out("  · %s — %d개" % (why, len(group)))
             for o in group[:3]:
                 out(dim("      " + clip(o.path, width - 8, tail=True)))
+                if o.dest:
+                    out(dim("        복사본: " + clip(o.dest, width - 18, tail=True)))
         if any("1743" in o.message or "권한" in o.message for o in failed):
             out(yellow("  ↳ 시스템 설정 → 개인정보 보호 및 보안 → 자동화 에서 터미널이 Finder 를 제어하도록 허용하세요."))
     if dry_run or not done:
@@ -1937,10 +2212,8 @@ def print_outcomes(outcomes: List[Outcome], action: str, dry_run: bool, log_path
         out("참고")
         out("  · 지운 파일은 보통 30일 동안 iCloud.com → Drive → '최근 삭제된 항목'에서 복구할 수 있습니다.")
         out("  · 용량이 바로 늘지 않으면 그곳에서 완전히 삭제하세요. 반영에 몇 분 걸릴 수 있습니다.")
-    for o in done:
-        if o.dest:
-            out("  · 보관한 곳: %s" % os.path.dirname(o.dest))
-            break
+    if archive_dir and any(o.dest for o in done):
+        out("  · 보관한 곳: %s" % archive_dir)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1998,7 +2271,12 @@ def cmd_scan(args: argparse.Namespace, opts: Options) -> int:
     plan = None
     if not args.no_plan and cands:
         plan = args.plan or os.path.join(args.out_dir, "plan-%s.csv" % _stamp())
-        write_plan(plan, cands)
+        try:
+            write_plan(plan, cands)
+        except OSError as err:
+            out(yellow("\nplan 파일을 쓰지 못했습니다 (%s): %s" % (err.strerror or err, plan)))
+            out(yellow("  --out-dir 또는 --plan 으로 쓸 수 있는 곳을 지정하세요."))
+            plan = None
     me = "python3 " + (sys.argv[0] or "icloud_cleaner.py")
     heading("다음 단계")
     if not cands:
@@ -2048,7 +2326,7 @@ def _choose_category(
         can_expand = expand is not None and any(i.unit == "folder" for i in items)
         if can_expand:
             hint += "[e] 폴더 펼치기  "
-        answer = _ask_key("  " + hint + "[n] 건너뛰기  [q] 그만: ")
+        answer = _ask_key("  " + hint + "[n] 건너뛰기  [q] 그만 고르기: ")
         if answer in ("y", "yes"):
             return suggestion
         if answer == "a":
@@ -2164,8 +2442,11 @@ def _run(
         archive_dir = os.path.join(check_archive_dir(archive_dir or os.path.join(args.out_dir, "archive"), base, roots), _stamp())
         if not args.dry_run:
             probe = os.path.dirname(archive_dir)
-            os.makedirs(probe, exist_ok=True)
-            free = shutil.disk_usage(probe).free
+            try:
+                os.makedirs(probe, exist_ok=True)
+                free = shutil.disk_usage(probe).free
+            except OSError as err:
+                raise CleanerError("보관 폴더를 쓸 수 없습니다 (%s): %s" % (err.strerror or err, probe))
             if free < total * 1.05 + 10**8:
                 raise CleanerError("보관할 곳의 빈 공간이 모자랍니다: 필요 %s, 남은 공간 %s" % (fmt_size(total), fmt_size(free)))
             cloud_only = [i.size for i in chosen if not i.local]
@@ -2184,7 +2465,7 @@ def _run(
     out("대상      : %d개 · %s" % (len(chosen), fmt_size(total)))
     if archive_dir:
         out("보관 위치 : %s" % archive_dir)
-    in_trash = [i for i in chosen if i.category == "trash"]
+    in_trash = [i for i in chosen if getattr(_root_of(i.path, roots), "kind", "") == "trash"]
     if in_trash and action == "trash":
         out("이미 휴지통에 있는 %d개는 완전히 삭제합니다 (휴지통에서 그 항목만 비우는 것과 같습니다)." % len(in_trash))
     if shared and not include_shared:
@@ -2200,6 +2481,16 @@ def _run(
             return 0
 
     log_path = os.path.join(args.out_dir, "logs", "run-%s.jsonl" % _stamp())
+    if not args.dry_run:
+        # 무엇을 지웠는지 적어 둘 수 없다면 시작하지 않는다.
+        log_dir = os.path.dirname(log_path)
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError as err:
+            raise CleanerError("기록 폴더를 만들 수 없습니다 (%s): %s\n  --out-dir 로 쓸 수 있는 곳을 지정하세요."
+                               % (err.strerror or err, log_dir))
+        if not os.access(log_dir, os.W_OK):
+            raise CleanerError("기록 폴더에 쓸 수 없습니다: %s\n  --out-dir 로 쓸 수 있는 곳을 지정하세요." % log_dir)
     outcomes: List[Outcome] = []
     try:
         outcomes = execute(chosen, action, base, roots, opts, archive_dir=archive_dir,
@@ -2207,7 +2498,7 @@ def _run(
     except KeyboardInterrupt:
         out(yellow("\n중간에 멈췄습니다. 이미 처리한 항목은 기록 파일에 남아 있습니다: %s" % log_path))
         return 130
-    print_outcomes(outcomes, action, args.dry_run, log_path)
+    print_outcomes(outcomes, action, args.dry_run, log_path, archive_dir)
     return 0 if all(o.ok for o in outcomes) else 2
 
 
@@ -2356,6 +2647,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return args.func(args, opts)
     except CleanerError as err:
         sys.stderr.write(safe_text("오류: %s\n" % err))
+        return 1
+    except OSError as err:
+        where = " (%s)" % err.filename if err.filename else ""
+        sys.stderr.write(safe_text("오류: %s%s\n" % (err.strerror or err, where)))
         return 1
     except KeyboardInterrupt:
         sys.stderr.write("\n중단했습니다.\n")

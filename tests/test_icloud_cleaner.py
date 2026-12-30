@@ -7,8 +7,10 @@
 macOS 에서만 의미가 있는 검사는 자동으로 건너뛴다.
 """
 
+import csv
 import io
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -45,6 +47,20 @@ def make(root, rel, size=0, days_old=0, data=None):
 def age(path, days_old):
     t = time.time() - days_old * DAY
     os.utime(path, (t, t))
+
+
+def make_stub(folder, name, size, days_old=0, **extra):
+    """구형 macOS 의 '.이름.icloud' 자리표시 파일을 만든다."""
+    path = os.path.join(folder, ".%s.icloud" % os.path.basename(name))
+    os.makedirs(folder, exist_ok=True)
+    with open(path, "wb") as fh:
+        plistlib.dump(dict({"NSURLNameKey": name, "NSURLFileSizeKey": size}, **extra), fh, fmt=plistlib.FMT_BINARY)
+    age(path, days_old)
+    return path
+
+
+def files_under(path):
+    return sorted(os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs)
 
 
 def age_tree(path, days_old):
@@ -536,7 +552,7 @@ class ExecuteTests(TreeCase):
             raise OSError("디스크 가득")
 
         dest = os.path.join(self.tmp, "external")
-        with mock.patch.object(ic, "_copy_file", broken_copy):
+        with mock.patch.object(ic, "_copy_item", broken_copy):
             outcomes = ic.execute([item], "archive", result.base, result.roots, opts, archive_dir=dest)
         self.assertFalse(outcomes[0].ok)
         self.assertTrue(os.path.exists(self.old))
@@ -581,6 +597,8 @@ class ExecuteTests(TreeCase):
         entries = [ic.Item(path=p, container="", rel="x", size=-1, mtime=-1, last_used=0) for p in victims]
         outcomes = ic.execute(entries, "delete", base, roots, opts)
         self.assertEqual([o.ok for o in outcomes], [False] * len(victims))
+        # 크기가 달라서가 아니라 경로 때문에 거절된 것이어야 한다
+        self.assertFalse([o.message for o in outcomes if "scan" in o.message])
         self.assertTrue(os.path.exists(outside))
         self.assertTrue(os.path.isdir(os.path.join(self.root, ".Trash")))
         self.assertTrue(os.path.exists(self.keep))
@@ -601,6 +619,7 @@ class ExecuteTests(TreeCase):
         entries = [ic.Item(path=p, container="", rel="x", size=-1, mtime=-1, last_used=0) for p in victims]
         outcomes = ic.execute(entries, "delete", base, roots, ic.Options(root=self.root))
         self.assertEqual([o.ok for o in outcomes], [False] * len(victims), [o.message for o in outcomes])
+        self.assertFalse([o.message for o in outcomes if "scan" in o.message])
         self.assertTrue(os.path.exists(self.keep))
         self.assertTrue(os.path.isdir(os.path.join(self.root, ".Trash")))
         self.assertTrue(os.path.isdir(self.root + "2"))
@@ -608,8 +627,9 @@ class ExecuteTests(TreeCase):
     def test_trailing_slash_on_a_real_item_still_works(self):
         base, roots = ic.discover_roots(self.root)
         folder = os.path.join(self.root, "임시폴더")
-        make(self.root, "임시폴더/a.bin", 10, 1)
-        entry = ic.Item(path=folder + os.sep, container="", rel="x", size=-1, mtime=-1, last_used=0)
+        inner = make(self.root, "임시폴더/a.bin", 10, 1)
+        entry = ic.Item(path=folder + os.sep, container="", rel="x", size=10,
+                        mtime=os.path.getmtime(inner), last_used=0)
         outcomes = ic.execute([entry], "delete", base, roots, ic.Options(root=self.root))
         self.assertTrue(outcomes[0].ok, outcomes[0].message)
         self.assertFalse(os.path.exists(folder))
@@ -627,6 +647,7 @@ class ExecuteTests(TreeCase):
             entries = [ic.Item(path=p, container="", rel="x", size=-1, mtime=-1, last_used=0) for p in victims]
             outcomes = ic.execute(entries, "delete", base_, roots, ic.Options())
         self.assertEqual([o.ok for o in outcomes], [False, False, False])
+        self.assertFalse([o.message for o in outcomes if "scan" in o.message])
         self.assertTrue(os.path.exists(os.path.join(drive, "Documents/a.txt")))
 
     def test_shared_items_need_explicit_flag(self):
@@ -685,6 +706,417 @@ class ExecuteTests(TreeCase):
     def test_missing_root_is_a_clean_error(self):
         code, _ = self.run_cli("scan", "--root", os.path.join(self.tmp, "nope"))
         self.assertEqual(code, 1)
+
+
+class SafetyTests(TreeCase):
+    """스캔과 실행 사이에 생긴 변화, 폴더를 통째로 다룰 때 생길 수 있는 사고를 막는지 검사한다."""
+
+    def old_folder(self):
+        r = self.root
+        make(r, "보관/2019/a.mov", 3 * MB, 1500)
+        make(r, "보관/2019/b.mov", 3 * MB, 1500)
+        make(r, "보관/요즘.txt", 10, 1)
+        return os.path.join(r, "보관", "2019")
+
+    def folder_item(self, **kw):
+        opts, result, cands = self.scan(**kw)
+        return opts, result, [c for c in cands if c.rel == "보관/2019"][0]
+
+    def write_plan(self, cands, target=None):
+        ic.preselect(cands, target)
+        path = os.path.join(self.out, "plan.csv")
+        ic.write_plan(path, cands)
+        return path
+
+    def apply(self, plan, action="delete", *extra):
+        return self.run_cli("apply", plan, "--root", self.root, "--out-dir", self.out,
+                            "--action", action, "--yes", *extra)
+
+    # ── 폴더를 통째로 다룰 때
+
+    def test_archive_refuses_folder_holding_a_placeholder(self):
+        # 자리표시 파일만 복사하고 원본을 지우면 실제 내용은 어디에도 남지 않는다.
+        folder = self.old_folder()
+        stub = make_stub(folder, "큰 영상.mov", 700 * MB, 1500)
+        age(folder, 1500)
+        opts, result, item = self.folder_item()
+        self.assertEqual(item.size, 706 * MB)
+        dest = os.path.join(self.tmp, "external")
+        outcomes = ic.execute([item], "archive", result.base, result.roots, opts, archive_dir=dest)
+        self.assertFalse(outcomes[0].ok)
+        self.assertIn(".icloud", outcomes[0].message)
+        self.assertTrue(os.path.exists(stub))
+        self.assertEqual(len(files_under(folder)), 3)
+        self.assertEqual(files_under(dest), [])
+
+    def test_exclude_reaches_inside_projects(self):
+        r = self.root
+        make(r, "talks/icra/main.tex", 5000, 1500)
+        make(r, "talks/icra/refs.bib", 5000, 1500)
+        make(r, "talks/icra/keep/slides.key", 4 * MB, 1500)
+        make(r, "talks/other/video.mov", 4 * MB, 1500)
+        make(r, "talks/other/video2.mov", 4 * MB, 1500)
+        make(r, "최근.txt", 10, 1)
+        age_tree(os.path.join(r, "talks"), 1500)
+        _, _, cands = self.scan()
+        self.assertEqual([c.rel for c in cands], ["talks"])
+        for pattern in ("*.key", "talks/icra/keep", "keep", "talks/icra/keep/slides.key"):
+            _, _, cands = self.scan(exclude=[pattern])
+            self.assertEqual([c.rel for c in cands], ["talks/other"], pattern)
+
+    def test_exclude_reaches_extracted_cache_folders(self):
+        r = self.root
+        make(r, "site/package.json", 100, 5)
+        make(r, "site/node_modules/dep/index.js", 3 * MB, 400)
+        _, _, cands = self.scan()
+        self.assertEqual([c.rel for c in cands], ["site/node_modules"])
+        for pattern in ("node_modules", "site/node_modules", "dep"):
+            _, _, cands = self.scan(exclude=[pattern])
+            self.assertEqual(cands, [], pattern)
+
+    def test_tmp_content_blocks_whole_folder(self):
+        # 'tmp' 와 '*.tmp' 는 iCloud 에 올라가지 않는다. 이 Mac 에만 있으니 폴더째 지우면 함께 사라진다.
+        folder = self.old_folder()
+        make(self.root, "보관/2019/tmp/작업중.docx", 2 * MB, 0)
+        age(folder, 1500)
+        _, _, cands = self.scan()
+        rels = [c.rel for c in cands]
+        self.assertNotIn("보관/2019", rels)
+        self.assertIn("보관/2019/a.mov", rels)
+
+    def test_tmp_inside_dev_cache_does_not_block(self):
+        r = self.root
+        make(r, "site/package.json", 100, 5)
+        make(r, "site/node_modules/dep/index.js", 3 * MB, 400)
+        make(r, "site/node_modules/dep/tmp/scratch.js", 1000, 400)
+        opts, result, cands = self.scan()
+        self.assertEqual([c.rel for c in cands], ["site/node_modules"])
+        outcomes = ic.execute(cands, "delete", result.base, result.roots, opts)
+        self.assertTrue(outcomes[0].ok, outcomes[0].message)
+
+    def test_local_only_content_added_after_scan_blocks_removal(self):
+        folder = self.old_folder()
+        opts, result, item = self.folder_item()
+        # 크기와 수정 시각 검사로는 보이지 않는 변화다 (iCloud 에 올라가지 않는 항목은 세지 않으므로).
+        make(self.root, "보관/2019/data.nosync/원본.bin", 100, 1500)
+        outcomes = ic.execute([item], "delete", result.base, result.roots, opts)
+        self.assertFalse(outcomes[0].ok)
+        self.assertIn("nosync", outcomes[0].message)
+        self.assertTrue(os.path.isdir(folder))
+
+    # ── 중복 파일
+
+    def dup_pair(self):
+        blob = os.urandom(2 * MB)
+        keep = make(self.root, "사진/여행.jpg", data=blob, days_old=20)
+        dup = make(self.root, "사진/여행 복사본.jpg", data=blob, days_old=20)
+        return keep, dup
+
+    def test_duplicate_goes_only_while_original_is_intact(self):
+        keep, dup = self.dup_pair()
+        _, _, cands = self.scan()
+        plan = self.write_plan(cands)
+        chosen = ic.read_plan(plan)
+        self.assertEqual([(i.path, i.keeper_path, i.keeper_size) for i in chosen], [(dup, keep, 2 * MB)])
+
+        with open(keep, "ab") as fh:
+            fh.write(b"edited after the scan")
+        code, text = self.apply(plan)
+        self.assertEqual(code, 2)
+        self.assertIn("원본", text)
+        self.assertTrue(os.path.exists(dup))
+
+        os.remove(keep)
+        code, text = self.apply(plan)
+        self.assertEqual(code, 2)
+        self.assertTrue(os.path.exists(dup))  # 마지막 남은 사본은 지우지 않는다
+
+    def test_duplicate_is_removed_when_original_is_unchanged(self):
+        keep, dup = self.dup_pair()
+        _, _, cands = self.scan()
+        code, text = self.apply(self.write_plan(cands))
+        self.assertEqual(code, 0, text)
+        self.assertFalse(os.path.exists(dup))
+        self.assertTrue(os.path.exists(keep))
+
+    def test_duplicate_and_its_original_never_both_go(self):
+        keep, dup = self.dup_pair()
+        opts, result, cands = self.scan()
+        original = [i for i in result.items if i.path == keep][0]
+        outcomes = ic.execute([cands[0], original], "delete", result.base, result.roots, opts)
+        self.assertEqual(sorted(o.ok for o in outcomes), [False, True])
+        self.assertEqual([os.path.exists(keep), os.path.exists(dup)], [False, True])
+
+    def test_duplicate_without_original_info_is_refused(self):
+        keep, dup = self.dup_pair()
+        opts, result, cands = self.scan()
+        cands[0].keeper_path = ""
+        outcomes = ic.execute(cands, "delete", result.base, result.roots, opts)
+        self.assertFalse(outcomes[0].ok)
+        self.assertTrue(os.path.exists(dup))
+
+    # ── plan 파일
+
+    def test_plan_keeps_spaces_at_the_ends_of_names(self):
+        plain = make(self.root, "docs/report.mov", 3 * MB, 900)
+        spaced = make(self.root, "docs/report.mov ", 3 * MB, 900)
+        when = time.time() - 900 * DAY
+        for path in (plain, spaced):
+            os.utime(path, (when, when))
+        _, _, cands = self.scan(no_group=True)
+        for c in cands:
+            c.selected = c.path == spaced
+        plan = os.path.join(self.out, "plan.csv")
+        ic.write_plan(plan, cands)
+        code, text = self.apply(plan)
+        self.assertEqual(code, 0, text)
+        self.assertEqual([os.path.exists(plain), os.path.exists(spaced)], [True, False])
+
+    def edit_plan(self, plan, change):
+        with open(plan, encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        for row in rows:
+            change(row)
+        with open(plan, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def test_plan_rows_with_mangled_numbers_are_not_applied(self):
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        # 표 프로그램이 숫자 칸을 바꿔 저장한 경우. 값을 읽을 수 없으면 '바뀌었는지' 확인할 수 없으니 지우지 않는다.
+        for bad, why in (("3,000,000", "bytes"), ("", "bytes"), ("nan", "bytes"), ("-1", "bytes"),
+                         ("2.9E+06", "바뀜")):  # 읽히기는 하지만 실제 크기와 다른 값
+            _, _, cands = self.scan()
+            plan = self.write_plan(cands, 100 * MB)
+            self.edit_plan(plan, lambda row: row.update({"bytes": bad}))
+            code, text = self.apply(plan)
+            self.assertEqual(code, 2, bad)
+            self.assertIn(why, text, bad)
+            self.assertTrue(os.path.exists(old), bad)
+
+    def test_plan_category_text_cannot_force_permanent_delete(self):
+        # '분류' 칸을 trash 로 고쳐도, 실제로 휴지통 안에 있지 않은 것은 휴지통으로 '옮길' 뿐이다.
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        make(self.root, ".Trash/gone.zip", 2 * MB, 1)
+        opts, result, cands = self.scan()
+        item = [c for c in cands if c.path == old][0]
+        item.category = "trash"
+        seen = []
+
+        def fake_finder(paths):
+            seen.extend(paths)
+            return {p: "시험" for p in paths}
+
+        with mock.patch.object(ic, "finder_trash", fake_finder):
+            outcomes = ic.execute([item], "trash", result.base, result.roots, opts)
+        self.assertEqual(seen, [old])
+        self.assertEqual(outcomes[0].action, "trash")
+        self.assertTrue(os.path.exists(old))
+
+    def test_unreadable_plan_files_are_clean_errors(self):
+        os.makedirs(self.out)
+        plan = os.path.join(self.out, "plan.csv")
+        samples = [
+            b"\xff\xfe" + "선택\t경로\nx\t/tmp/a\n".encode("utf-16-le"),  # Excel '유니코드 텍스트'
+            b"a,b\n1,2\n",          # 다른 CSV
+            b"\x00\x00\x00",
+            b"",
+            "선택,경로\nx,\"끝나지 않는 따옴표\n".encode("utf-8") * 3,
+        ]
+        for data in samples:
+            with open(plan, "wb") as fh:
+                fh.write(data)
+            code, _ = self.apply(plan)
+            self.assertIn(code, (0, 1, 2), data[:20])  # 오류 메시지나 건너뜀으로 끝난다. 예외로 죽지 않는다
+        self.assertEqual(self.run_cli("apply", os.path.join(self.out, "없는 파일.csv"), "--yes")[0], 1)
+
+    def test_plan_with_broken_filename_bytes_still_roundtrips(self):
+        if sys.platform == "darwin":
+            self.skipTest("APFS 는 UTF-8 이 아닌 이름을 받지 않는다")
+        raw = os.path.join(os.fsencode(self.root), b"docs", b"caf\xe9 \xed\x95\x9c\xea\xb8\x80.mov")
+        os.makedirs(os.path.dirname(raw))
+        with open(raw, "wb") as fh:
+            fh.write(b"x" * (3 * MB))
+        os.utime(raw, (time.time() - 900 * DAY,) * 2)
+        _, _, cands = self.scan()
+        code, text = self.apply(self.write_plan(cands, 100 * MB))
+        self.assertEqual(code, 0, text)
+        self.assertFalse(os.path.exists(raw))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root 는 권한 제한을 받지 않음")
+    def test_unwritable_out_dir_stops_before_anything_is_removed(self):
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        _, _, cands = self.scan()
+        plan = self.write_plan(cands, 100 * MB)
+        locked = os.path.join(self.tmp, "locked")
+        os.makedirs(locked)
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        code, _ = self.run_cli("apply", plan, "--root", self.root, "--out-dir", os.path.join(locked, "out"),
+                               "--action", "delete", "--yes")
+        self.assertEqual(code, 1)
+        self.assertTrue(os.path.exists(old))
+        code, text = self.run_cli("scan", "--root", self.root, "--out-dir", os.path.join(locked, "out"))
+        self.assertEqual(code, 0)  # 리포트는 보여 주고, plan 을 못 썼다고 알린다
+        self.assertIn("plan 파일을 쓰지 못했습니다", text)
+
+    # ── 자리표시 파일
+
+    def test_placeholder_parsing_is_strict(self):
+        folder = os.path.join(self.root, "docs")
+        self.assertEqual(ic.parse_icloud_stub(make_stub(folder, "영상.mov", 5)), ("영상.mov", 5))
+        for name in ("../../밖으로.mov", "/etc/passwd", "sub/inner.mov", "..", ".", ""):
+            self.assertIsNone(ic.parse_icloud_stub(make_stub(folder, name, 5)), name)
+        self.assertIsNone(ic.parse_icloud_stub(make_stub(folder, "음수.mov", -5)))
+        # 자리표시 파일은 아주 작다. 큰 파일이나 내려받지 않은 파일은 열어 보지 않는다.
+        big = make_stub(folder, "큰것.mov", 5, padding=b"x" * 100_000)
+        self.assertIsNone(ic.parse_icloud_stub(big))
+        small = make_stub(folder, "작은것.mov", 5)
+        with mock.patch.object(ic, "is_dataless", lambda st: True), \
+                mock.patch("builtins.open", side_effect=AssertionError("열면 다운로드가 시작된다")):
+            self.assertIsNone(ic.parse_icloud_stub(small))
+
+    # ── 보관
+
+    def test_archive_reports_the_copy_when_original_cannot_be_removed(self):
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        opts, result, cands = self.scan()
+        real_remove = ic._remove
+
+        def stubborn(path):
+            if path == old:
+                raise PermissionError(1, "Operation not permitted")
+            real_remove(path)
+
+        dest = os.path.join(self.tmp, "external")
+        with mock.patch.object(ic, "_remove", stubborn):
+            outcomes = ic.execute(cands, "archive", result.base, result.roots, opts, archive_dir=dest)
+        self.assertFalse(outcomes[0].ok)
+        self.assertIn("복사본", outcomes[0].message)
+        self.assertEqual(files_under(dest), [outcomes[0].dest])
+        self.assertTrue(os.path.exists(old))
+
+    def test_archive_notices_a_file_changed_during_the_copy(self):
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        opts, result, cands = self.scan()
+        real_copy = ic._copy_item
+
+        def slow_copy(src, dst):
+            real_copy(src, dst)
+            with open(src, "ab") as fh:  # 복사가 끝난 직후 원본에 내용이 더해졌다
+                fh.write(b"appended while copying")
+
+        dest = os.path.join(self.tmp, "external")
+        with mock.patch.object(ic, "_copy_item", slow_copy):
+            outcomes = ic.execute(cands, "archive", result.base, result.roots, opts, archive_dir=dest)
+        self.assertFalse(outcomes[0].ok)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(files_under(dest), [])
+
+    def test_archive_stays_inside_archive_dir_for_differently_spelled_paths(self):
+        old = make(self.root, "docs/옛날.mov", 3 * MB, 900)
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(self.root, alias)
+        base, roots = ic.discover_roots(self.root)
+        entry = ic.Item(path=os.path.join(alias, "docs", "옛날.mov"), container="", rel="x",
+                        size=3 * MB, mtime=os.path.getmtime(old), last_used=0)
+        dest = os.path.join(self.tmp, "external")
+        outcomes = ic.execute([entry], "archive", base, roots, ic.Options(root=self.root), archive_dir=dest)
+        self.assertTrue(outcomes[0].ok, outcomes[0].message)
+        self.assertEqual(files_under(dest), [os.path.join(dest, "Drive", "docs", "옛날.mov")])
+        self.assertFalse(os.path.exists(old))
+
+    def test_project_and_its_cache_archive_as_one_folder(self):
+        r = self.root
+        make(r, "old-site/package.json", 100, 900)
+        make(r, "old-site/index.js", 2 * MB, 900)
+        make(r, "old-site/node_modules/dep/index.js", 3 * MB, 900)
+        age_tree(os.path.join(r, "old-site"), 900)
+        _, _, cands = self.scan()
+        self.assertEqual(sorted(c.rel for c in cands), ["old-site", "old-site/node_modules"])
+        dest = os.path.join(self.tmp, "external")
+        code, text = self.apply(self.write_plan(cands, 1000 * MB), "archive", "--archive-dir", dest)
+        self.assertEqual(code, 0, text)
+        self.assertFalse(os.path.exists(os.path.join(r, "old-site")))
+        stamp = os.path.join(dest, os.listdir(dest)[0], "Drive")
+        self.assertEqual(os.listdir(stamp), ["old-site"])  # 'old-site (2)' 로 갈라지지 않는다
+        copied = [os.path.relpath(f, stamp) for f in files_under(stamp)]
+        self.assertEqual(copied, ["old-site/index.js", "old-site/node_modules/dep/index.js", "old-site/package.json"])
+        self.assertIn("5.0 MB", text)  # 프로젝트 2MB + 캐시 3MB 가 한 번씩만 세어진다
+
+    # ── 분류
+
+    def test_disk_image_is_an_installer_only_when_it_was_downloaded(self):
+        r = self.root
+        make(r, "금고/가족 기록.dmg", 5 * MB, 200)   # 직접 만든 디스크 이미지일 수 있다
+        make(r, "금고/tool.pkg", 5 * MB, 200)
+        make(r, "Downloads/Zoom.dmg", 5 * MB, 200)
+        _, _, cands = self.scan()
+        self.assertEqual(sorted(c.rel for c in cands if c.category == "installer"),
+                         ["Downloads/Zoom.dmg", "금고/tool.pkg"])
+        self.assertNotIn("금고/가족 기록.dmg", [c.rel for c in cands])
+        with mock.patch.object(ic, "has_download_mark", lambda path: True):
+            _, _, cands = self.scan()
+        self.assertIn("금고/가족 기록.dmg", [c.rel for c in cands if c.category == "installer"])
+
+    # ── 데스크탑·문서 폴더가 홈 폴더에 있는 구성
+
+    def home_layout(self):
+        home = os.path.join(self.tmp, "home")
+        base = os.path.join(home, "Library", "Mobile Documents")
+        drive = os.path.join(base, ic.CLOUD_DOCS)
+        make(drive, "기타/옛날.mov", 3 * MB, 900)
+        make(home, "Documents/오래된 보고서.pdf", 3 * MB, 900)
+        make(home, "Documents/최근.pdf", 10, 1)
+        make(home, "Desktop/스크린샷 2024-01-02 오후 3.04.05.png", 300_000, 200)
+        make(home, "Movies/iCloud 밖.mov", 3 * MB, 900)
+        for name in ("Documents", "Desktop"):
+            os.symlink(os.path.join(home, name), os.path.join(drive, name))
+        os.symlink(os.path.join(home, "Movies"), os.path.join(drive, "Movies"))  # 아무 링크나 따라가지는 않는다
+        return home, base
+
+    def test_desktop_and_documents_in_home_folder_are_scanned(self):
+        home, base = self.home_layout()
+        with mock.patch.object(ic, "HOME", home), mock.patch.object(ic, "MOBILE_DOCS", base):
+            opts = ic.Options()
+            result, cands, _ = ic.prepare(opts)
+            self.assertEqual(sorted(c.rel for c in cands),
+                             ["Desktop/스크린샷 2024-01-02 오후 3.04.05.png", "Documents/오래된 보고서.pdf", "기타/옛날.mov"])
+            self.assertEqual({c.container for c in cands}, {"iCloud Drive"})
+            self.assertEqual(result.usage[("drive", "iCloud Drive")][0], 6 * MB + 300_000 + 10)
+
+            _, excluded, _ = ic.prepare(ic.Options(exclude=["Documents"]))
+            self.assertNotIn("Documents/오래된 보고서.pdf", [c.rel for c in excluded])
+
+            # 홈 폴더의 Desktop·Documents 자체와 iCloud 밖의 파일은 지우지 않는다
+            victims = [os.path.join(home, "Documents"), os.path.join(home, "Desktop"),
+                       os.path.join(home, "Movies", "iCloud 밖.mov"), home]
+            entries = [ic.Item(path=p, container="", rel="x", size=-1, mtime=-1, last_used=0) for p in victims]
+            outcomes = ic.execute(entries, "delete", result.base, result.roots, opts)
+            self.assertEqual([o.ok for o in outcomes], [False] * 4)
+            self.assertFalse([o.message for o in outcomes if "scan" in o.message])
+
+            with self.assertRaises(ic.CleanerError):  # 동기화되는 폴더는 보관 장소가 될 수 없다
+                ic.check_archive_dir(os.path.join(home, "Documents", "보관"), result.base, result.roots)
+
+            doc = [c for c in cands if c.rel.startswith("Documents/")][0]
+            dest = os.path.join(self.tmp, "external")
+            outcomes = ic.execute([doc], "archive", result.base, result.roots, opts, archive_dir=dest)
+            self.assertTrue(outcomes[0].ok, outcomes[0].message)
+            self.assertEqual(files_under(dest), [os.path.join(dest, "iCloud Drive", "Documents", "오래된 보고서.pdf")])
+        self.assertTrue(os.path.exists(os.path.join(home, "Documents", "최근.pdf")))
+        self.assertTrue(os.path.exists(os.path.join(home, "Movies", "iCloud 밖.mov")))
+
+    def test_real_desktop_folder_inside_drive_is_not_scanned_twice(self):
+        home = os.path.join(self.tmp, "home")
+        base = os.path.join(home, "Library", "Mobile Documents")
+        make(os.path.join(base, ic.CLOUD_DOCS), "Desktop/옛날.mov", 3 * MB, 900)
+        make(home, "Desktop/동기화 안 되는 파일.mov", 3 * MB, 900)
+        with mock.patch.object(ic, "HOME", home), mock.patch.object(ic, "MOBILE_DOCS", base):
+            result, cands, _ = ic.prepare(ic.Options())
+        self.assertEqual([c.rel for c in cands], ["Desktop/옛날.mov"])
+        self.assertEqual(len(result.roots), 1)
 
 
 class WizardTests(TreeCase):
@@ -794,6 +1226,64 @@ class MacOnlyTests(TreeCase):
         if os.path.exists(trashed):
             os.remove(trashed)
         shutil.rmtree(os.path.join(os.path.expanduser("~/.Trash"), "sub"), ignore_errors=True)
+
+    def test_finder_trash_one_request_per_batch(self):
+        a = make(self.root, "한꺼번에/a.txt", 10)
+        b = make(self.root, "한꺼번에/b.txt", 10)
+        missing = os.path.join(self.root, "한꺼번에", "없는 파일.txt")
+        del ic.TRASH_MODES[:]
+        failed = ic.finder_trash([a, missing, b])
+        print("\n  [mac] Finder 휴지통 방식:", ic.TRASH_MODES, "실패:", failed or "없음", file=sys.stderr)
+        if failed and any("1743" in m for m in failed.values()):
+            self.skipTest("이 환경에서는 Finder 자동화 권한이 없음")
+        self.assertEqual(failed, {})
+        self.assertEqual([os.path.exists(a), os.path.exists(b)], [False, False])
+        for name in ("a.txt", "b.txt"):
+            trashed = os.path.join(os.path.expanduser("~/.Trash"), name)
+            if os.path.exists(trashed):
+                os.remove(trashed)
+
+    def test_download_mark_is_read_from_real_xattr(self):
+        plain = make(self.root, "금고/직접 만든 것.dmg", 5 * MB, 200)
+        fetched = make(self.root, "금고/내려받은 것.dmg", 5 * MB, 200)
+        subprocess.run(["xattr", "-w", "com.apple.quarantine", "0081;00000000;Safari;", fetched], check=True)
+        self.assertFalse(ic.has_download_mark(plain))
+        self.assertTrue(ic.has_download_mark(fetched))
+        _, _, cands = self.scan()
+        self.assertEqual([c.rel for c in cands if c.category == "installer"], ["금고/내려받은 것.dmg"])
+
+    def test_archive_keeps_extended_attributes_and_links(self):
+        r = self.root
+        tagged = make(r, "옛날 자료/태그 붙은 파일.mov", 3 * MB, 900)
+        make(r, "옛날 자료/sub/다른 파일.mov", 3 * MB, 900)
+        os.symlink("sub/다른 파일.mov", os.path.join(r, "옛날 자료", "바로가기"))
+        subprocess.run(["xattr", "-w", "com.example.note", "기억할 것", tagged], check=True)
+        age_tree(os.path.join(r, "옛날 자료"), 900)
+        make(r, "최근.txt", 10, 1)
+        opts, result, cands = self.scan()
+        self.assertEqual([c.rel for c in cands], ["옛날 자료"])
+        dest = os.path.join(self.tmp, "external")
+        outcomes = ic.execute(cands, "archive", result.base, result.roots, opts, archive_dir=dest)
+        self.assertTrue(outcomes[0].ok, outcomes[0].message)
+        self.assertFalse(os.path.exists(os.path.join(r, "옛날 자료")))
+        copy = os.path.join(outcomes[0].dest, "태그 붙은 파일.mov")
+        note = subprocess.run(["xattr", "-p", "com.example.note", copy], capture_output=True, text=True)
+        print("\n  [mac] 보관 복사본의 확장 속성:", repr(note.stdout.strip()), file=sys.stderr)
+        self.assertEqual(note.stdout.strip(), "기억할 것")
+        self.assertTrue(os.path.islink(os.path.join(outcomes[0].dest, "바로가기")))
+        self.assertEqual(os.path.getsize(os.path.join(outcomes[0].dest, "sub", "다른 파일.mov")), 3 * MB)
+        self.assertLess(os.path.getmtime(copy), time.time() - 800 * DAY)  # 날짜도 따라온다
+
+    def test_archive_single_file_with_ditto(self):
+        old = make(self.root, "docs/옛날 '따옴표' 영상.mov", 3 * MB, 900)
+        opts, result, cands = self.scan()
+        dest = os.path.join(self.tmp, "external")
+        outcomes = ic.execute(cands, "archive", result.base, result.roots, opts, archive_dir=dest)
+        self.assertTrue(outcomes[0].ok, outcomes[0].message)
+        self.assertTrue(os.path.isfile(outcomes[0].dest))
+        self.assertEqual(os.path.getsize(outcomes[0].dest), 3 * MB)
+        self.assertLess(os.path.getmtime(outcomes[0].dest), time.time() - 800 * DAY)  # 날짜도 따라온다
+        self.assertFalse(os.path.exists(old))
 
     def test_quota_does_not_crash(self):
         value = ic.icloud_quota_remaining()
