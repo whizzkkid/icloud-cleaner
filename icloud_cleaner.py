@@ -25,6 +25,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -526,6 +527,9 @@ UNIT_KIND = {
 }
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def ext_of(name: str) -> str:
     low = name.lower()
     for multi in (".tar.gz", ".tar.bz2", ".tar.xz"):
@@ -655,7 +659,8 @@ class Item:
 
     @property
     def display(self) -> str:
-        return "%s/%s" % (self.container, self.rel)
+        # 이름에 줄바꿈 같은 제어 문자가 있으면 표가 깨지므로 화면에는 ? 로 보여 준다.
+        return _CONTROL_RE.sub("?", "%s/%s" % (self.container, self.rel))
 
     @property
     def kind(self) -> str:
@@ -1442,7 +1447,7 @@ def print_report(
     for it in drive:
         first = it.rel.split("/", 1)[0]
         key = first if ("/" in it.rel or it.is_dir) else "(맨 위에 있는 파일들)"
-        by_top[it.container + "/" + key if it.origin == "app" else key] += it.size
+        by_top[_CONTROL_RE.sub("?", it.container + "/" + key if it.origin == "app" else key)] += it.size
         by_kind[it.kind][0] += it.size
         by_kind[it.kind][1] += it.nfiles
         age_days = (now - it.last_used) / DAY
@@ -1581,7 +1586,8 @@ def read_plan(path: str) -> List[Item]:
         unit = (row.get("폴더") or "").strip()
         items.append(Item(
             path=p, container="", rel=nfc(os.path.basename(p)), size=size, mtime=mtime,
-            last_used=mtime, is_dir=bool(unit), unit="" if unit == "dir" else unit,
+            last_used=mtime, local=(row.get("위치") or "").strip() != "클라우드",
+            is_dir=bool(unit), unit="" if unit == "dir" else unit,
             category=(row.get("분류") or "").strip(), reason=row.get("이유") or "",
             selected=True, shared=shared,
         ))
@@ -1962,6 +1968,15 @@ def _ask_key(prompt: str) -> str:
     return _HANGUL_KEYS.get(answer, answer)
 
 
+def _typed_path(text: str) -> str:
+    """터미널에 폴더를 끌어다 놓으면 'My\\ Disk' 처럼 들어온다. 따옴표·역슬래시를 풀어 준다."""
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        return text
+    return parts[0] if len(parts) == 1 else text
+
+
 def parse_picks(text: str, count: int) -> List[int]:
     """'1,3-5' → [0, 2, 3, 4]. 범위를 벗어난 번호는 버린다."""
     picks: List[int] = []
@@ -2128,7 +2143,7 @@ def cmd_clean(args: argparse.Namespace, opts: Options) -> int:
     archive_dir = None
     if action == "archive":
         default = os.path.join(args.out_dir, "archive")
-        archive_dir = args.archive_dir or _ask("보관할 폴더 (엔터 = %s): " % default) or default
+        archive_dir = args.archive_dir or _typed_path(_ask("보관할 폴더 (엔터 = %s): " % default)) or default
     return _run(chosen, action, archive_dir, args, opts, result.base, result.roots, confirm=True)
 
 
@@ -2169,6 +2184,9 @@ def _run(
     out("대상      : %d개 · %s" % (len(chosen), fmt_size(total)))
     if archive_dir:
         out("보관 위치 : %s" % archive_dir)
+    in_trash = [i for i in chosen if i.category == "trash"]
+    if in_trash and action == "trash":
+        out("이미 휴지통에 있는 %d개는 완전히 삭제합니다 (휴지통에서 그 항목만 비우는 것과 같습니다)." % len(in_trash))
     if shared and not include_shared:
         out(yellow("공유 중인 %d개는 건너뜁니다." % len(shared)))
     if unknown:

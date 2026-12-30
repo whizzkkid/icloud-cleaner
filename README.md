@@ -134,7 +134,12 @@ python3 icloud_cleaner.py guide         사진·백업·메시지 정리 안내
 | `--action trash\|archive\|delete` | `clean`: 물어봄, `apply`: trash | 처리 방법 |
 | `--archive-dir 폴더` | `~/iCloud-Cleaner/archive` | 보관할 곳 (iCloud 밖이어야 함) |
 | `--dry-run` | 꺼짐 | 실제로 바꾸지 않고 보여 주기만 |
+| `--include-shared` | 꺼짐 | 다른 사람과 공유 중인 항목도 처리합니다 |
+| `--yes` | 꺼짐 | (`apply` 전용) 확인 질문 없이 진행합니다 |
+| `--top N` | 15 | 리포트에 보여 줄 '가장 큰 항목' 수 |
+| `--plan 파일` / `--no-plan` | 자동 저장 | (`scan` 전용) plan 파일 위치를 정하거나 만들지 않습니다 |
 | `--out-dir 폴더` | `~/iCloud-Cleaner` | plan·기록 파일을 둘 곳 |
+| `--root 폴더` | iCloud Drive | 다른 폴더를 대상으로 시험해 볼 때 |
 
 ## plan 파일로 꼼꼼히 고르기
 
