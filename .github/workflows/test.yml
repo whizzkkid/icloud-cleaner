@@ -1,0 +1,36 @@
+name: tests
+
+# 코드나 테스트가 바뀔 때만 돈다. macOS 에서도 돌려서
+# Mac 에서만 확인되는 부분(파일 플래그, 최근 사용일, Finder 휴지통)을 검사한다.
+on:
+  push:
+    paths:
+      - "icloud_cleaner.py"
+      - "tests/**"
+      - ".github/workflows/test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Test
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
+
+      - name: Test with the Python that ships with macOS
+        if: runner.os == 'macOS'
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests -v
