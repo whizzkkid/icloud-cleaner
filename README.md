@@ -11,6 +11,7 @@
 <img alt="macOS" src="https://img.shields.io/badge/macOS-000000?style=flat-square&logo=apple&logoColor=white">
 <img alt="Python 3.9 이상" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="설치 필요 없음" src="https://img.shields.io/badge/%EC%84%A4%EC%B9%98-%ED%95%84%EC%9A%94%20%EC%97%86%EC%9D%8C-2ea44f?style=flat-square">
+<a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/%EB%9D%BC%EC%9D%B4%EC%84%A0%EC%8A%A4-MIT-yellow?style=flat-square"></a>
 <a href="https://github.com/whizzkkid/icloud-cleaner/actions/workflows/test.yml"><img alt="테스트" src="https://github.com/whizzkkid/icloud-cleaner/actions/workflows/test.yml/badge.svg"></a>
 </p>
 
@@ -352,3 +353,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 가짜 iCloud 폴더를 만들어 분석·분류·실행을 검사합니다. 표준 라이브러리만 씁니다.
+
+## 📄 라이선스
+
+MIT 라이선스입니다. 자세한 내용은 [LICENSE](LICENSE) 파일을 보세요.
